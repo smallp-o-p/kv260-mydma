@@ -4,12 +4,11 @@
 // the granule's scales, accumulates them over the K-groups, and streams the
 // finished fp32 results to S2MM.
 //
-//   compute block --t_c (16 x 44-bit sums)-----------> [ dequant_accumulator ] --m_res--> axi_dma_4 S2MM
-//   axi_controller --granule descriptor (gr_*)-------> [                     ]
-//                  <--gr_ready-------------------------
+//   compute block --t_c (16 x 44-bit sums)-------------> [ dequant_accumulator ] --m_res--> axi_dma_4 S2MM
+//   axi_controller --m_gr: granule descriptor (AXIS)---> [ s_gr                ]
 //
-// It latches t_c together with the descriptor on the accept edge
-// (gr_valid && gr_ready). That is safe because the compute block holds t_c
+// It latches t_c together with the descriptor (granule_desc.vh) on the accept
+// edge (s_gr TVALID && TREADY). That is safe because the compute block holds t_c
 // until the next t_clear, and the controller only sends t_clear after the
 // descriptor has been accepted.
 //
@@ -35,7 +34,7 @@ module dequant_accumulator #(
     parameter OUT_DEPTH = 16          // output FIFO, in 128-bit beats (multiple of 4)
 )(
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_res, ASSOCIATED_RESET aresetn" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_gr:m_res, ASSOCIATED_RESET aresetn" *)
     input  wire           aclk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -44,15 +43,10 @@ module dequant_accumulator #(
     // ---- from the compute block ----
     input  wire [16*44-1:0] t_c,          // row 0's 16 sums, column c in [44c +: 44]
 
-    // ---- granule descriptor from axi_controller (valid/ready) ----
-    input  wire           gr_valid,
-    output wire           gr_ready,
-    input  wire [31:0]    gr_sa,          // activation scale s_a[g]
-    input  wire [31:0]    gr_sw,          // weight scale from the granule's scale beat
-    input  wire [1:0]     gr_bank,        // lane p = which of the quad's 4 output tiles
-    input  wire           gr_first,       // g = 0: start from +0.0
-    input  wire           gr_last_g,      // g = G-1: send the results
-    input  wire           gr_last_call,   // last granule of the call: TLAST on its last beat
+    // ---- granule descriptor from axi_controller (fields: granule_desc.vh) ----
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_gr TDATA" *)  input  wire [71:0] s_gr_tdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_gr TVALID" *) input  wire        s_gr_tvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_gr TREADY" *) output wire        s_gr_tready,
 
     // ---- fp32 results to axi_dma_4 S2MM ----
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TDATA" *)  output wire [127:0] m_res_tdata,
@@ -62,6 +56,7 @@ module dequant_accumulator #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TREADY" *) input  wire         m_res_tready
 );
     `include "fp32_funcs.vh"
+    `include "granule_desc.vh"
 
     assign m_res_tkeep = 16'hFFFF;
 
@@ -79,18 +74,24 @@ module dequant_accumulator #(
     // ---------------- output credits ----------------
     reg  [5:0] committed;                    // beats promised to the FIFO and not yet sent
     wire       out_beat = m_res_tvalid && m_res_tready;
-    assign gr_ready = (st == S_IDLE) && (committed + 6'd4 <= OUT_DEPTH);
-    wire   accept   = gr_valid && gr_ready;
+    assign s_gr_tready = (st == S_IDLE) && (committed + 6'd4 <= OUT_DEPTH);
+    wire   accept      = s_gr_tvalid && s_gr_tready;
+    wire   in_last_g   = s_gr_tdata[GR_LAST_G];
 
     always @(posedge aclk) begin
         if (!aresetn) begin
             st <= S_IDLE; c <= 4'd0; committed <= 6'd0;
         end else begin
-            committed <= committed + ((accept && gr_last_g) ? 6'd4 : 6'd0) - (out_beat ? 6'd1 : 6'd0);
+            committed <= committed + ((accept && in_last_g) ? 6'd4 : 6'd0) - (out_beat ? 6'd1 : 6'd0);
             case (st)
             S_IDLE: if (accept) begin
-                sums_r <= t_c; sa_r <= gr_sa; sw_r <= gr_sw; bank_r <= gr_bank;
-                first_r <= gr_first; lastg_r <= gr_last_g; lastcall_r <= gr_last_call;
+                sums_r     <= t_c;
+                sa_r       <= s_gr_tdata[GR_SA +: 32];
+                sw_r       <= s_gr_tdata[GR_SW +: 32];
+                bank_r     <= s_gr_tdata[GR_BANK +: 2];
+                first_r    <= s_gr_tdata[GR_FIRST];
+                lastg_r    <= in_last_g;
+                lastcall_r <= s_gr_tdata[GR_LAST_CALL];
                 st <= S_SC1;
             end
             S_SC1: begin s_h <= fp_mul1(sa_r, sw_r); st <= S_SC2; end

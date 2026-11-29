@@ -14,7 +14,7 @@
 //       of t_c). One clock early still passes: the output stage copies t_c
 //       the clock after the controller leaves WAIT.
 //     * wires the block's t_c straight to dequant_accumulator, and the
-//       controller's granule descriptor (gr_*) to it, as in the block design
+//       controller's granule descriptor (m_gr -> s_gr) to it, as in the block design
 //     * holds m_res_tready low at random and checks every output bit for bit, and TLAST
 //   It runs CALLS calls back to back to exercise rel -> IDLE -> next load.
 //
@@ -137,9 +137,8 @@ module tb_axi_controller;
     end
 
     // ---------------- DUT: controller + output stage ----------------
-    wire        gr_valid, gr_ready, gr_first, gr_last_g, gr_last_call;
-    wire [31:0] gr_sa, gr_sw;
-    wire [1:0]  gr_bank;
+    wire [71:0] gr_tdata;                 // granule descriptor, fields in granule_desc.vh
+    wire        gr_tvalid, gr_tready;
 
     axi_controller dut (
         .aclk(clk), .aresetn(rstn),
@@ -147,8 +146,7 @@ module tb_axi_controller;
         .rd_en(rd_en), .rd_addr(rd_addr), .rel(rel),
         .t_valid(t_valid), .t_clear(t_clear), .t_a(t_a), .t_b(t_b),
         .t_done(t_done), .err(err),
-        .gr_valid(gr_valid), .gr_ready(gr_ready), .gr_sa(gr_sa), .gr_sw(gr_sw), .gr_bank(gr_bank),
-        .gr_first(gr_first), .gr_last_g(gr_last_g), .gr_last_call(gr_last_call),
+        .m_gr_tdata(gr_tdata), .m_gr_tvalid(gr_tvalid), .m_gr_tready(gr_tready),
         .s_w0_tdata(w_tdata[0]), .s_w0_tkeep(16'hffff), .s_w0_tlast(w_tlast[0]), .s_w0_tvalid(w_tvalid[0]), .s_w0_tready(w_tready[0]),
         .s_w1_tdata(w_tdata[1]), .s_w1_tkeep(16'hffff), .s_w1_tlast(w_tlast[1]), .s_w1_tvalid(w_tvalid[1]), .s_w1_tready(w_tready[1]),
         .s_w2_tdata(w_tdata[2]), .s_w2_tkeep(16'hffff), .s_w2_tlast(w_tlast[2]), .s_w2_tvalid(w_tvalid[2]), .s_w2_tready(w_tready[2]),
@@ -161,8 +159,7 @@ module tb_axi_controller;
     dequant_accumulator out_stage (
 `endif
         .aclk(clk), .aresetn(rstn), .t_c(t_c),
-        .gr_valid(gr_valid), .gr_ready(gr_ready), .gr_sa(gr_sa), .gr_sw(gr_sw), .gr_bank(gr_bank),
-        .gr_first(gr_first), .gr_last_g(gr_last_g), .gr_last_call(gr_last_call),
+        .s_gr_tdata(gr_tdata), .s_gr_tvalid(gr_tvalid), .s_gr_tready(gr_tready),
         .m_res_tdata(m_tdata), .m_res_tkeep(m_tkeep), .m_res_tlast(m_tlast),
         .m_res_tvalid(m_tvalid), .m_res_tready(m_tready)
     );

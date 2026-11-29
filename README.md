@@ -8,7 +8,7 @@ in, fp32 out) on the data they stream.
 ```
 DDR --> weight DMAs w0..w3 --> FIFOs ------------------------> axi_controller <--> compute block (tile)
 DDR --> axi_dma_4 MM2S    --> activation_buffer ------------> axi_controller          | t_c
-DDR <-- axi_dma_4 S2MM    <-- dequant_accumulator (fp32) <--- axi_controller (gr_*) <-+
+DDR <-- axi_dma_4 S2MM    <-- dequant_accumulator (fp32) <--- axi_controller (m_gr) <--+
 ```
 
 `mydma.ko` does not touch the DMA registers. AMD's in-kernel `xilinx_dma`

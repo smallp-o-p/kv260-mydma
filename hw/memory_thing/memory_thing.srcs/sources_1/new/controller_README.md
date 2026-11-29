@@ -3,7 +3,7 @@
 ```
 axi_dma_4 MM2S --s_act--> activation_buffer --rd_*/loaded/rel--> axi_controller --t_valid/t_clear/t_a/t_b--> compute block
 fifo_w0..3     --s_w0..3-------------------------------------> axi_controller <--t_done------------------ compute block
-                                                              axi_controller --gr_* descriptor--> output stage <--t_c-- compute block
+                                                              axi_controller --m_gr descriptor--> output stage <--t_c-- compute block
 axi_dma_4 S2MM <--m_res------------------------------------------------------------------------- output stage
 ```
 
@@ -15,7 +15,7 @@ on its own:
 
 - **`axi_controller`** only sequences: it reads the activations and weight
   lanes, drives the compute block, waits for `t_done`, then sends a *granule
-  descriptor* (`gr_*`) and waits for `gr_ready`. It never touches results.
+  descriptor* on `m_gr` and waits for TREADY. It never touches results.
 - **Compute block** (`tile_ref`, `systolic_tile`, ...): the tile contract
   below. Its `t_c` goes straight to the output stage.
 - **Output stage**: takes `t_c` when it accepts a descriptor and owns the
@@ -35,30 +35,36 @@ then `s_a[g]` (fp32, bytes 0-3) at word 8G+g. So `beat_count` = 9G, and the
 controller gets G from it (no header). K <= 3072, so G <= 24. For every
 granule (one lane's scale beat + 128 rows) the block does 128 steps.
 
-### The granule descriptor (controller -> output stage)
+### The granule descriptor (controller `m_gr` -> output stage `s_gr`)
 
-| Signal | Width | Meaning |
+One AXI4-Stream beat per granule, so it is a single interface connection in
+the block design. TVALID = this granule's `t_c` is final (the controller is
+in HAND); TREADY = the output stage took the granule and copied `t_c` this
+clock (hold it low while there's no room for the results). The 72-bit TDATA
+layout is defined once, in `granule_desc.vh`, which all three modules
+`include`:
+
+| Bits | Field | Meaning |
 | --- | --- | --- |
-| `gr_valid` | 1 | out: this granule's `t_c` is final (the controller is in HAND) |
-| `gr_ready` | 1 | in: the output stage took the granule and copied `t_c` this clock. Hold it low while there's no room for the results |
-| `gr_sa` | 32 | activation scale `s_a[g]` (fp32) |
-| `gr_sw` | 32 | weight scale of this granule (fp32, from its scale beat) |
-| `gr_bank` | 2 | lane p = output tile 4q+p of the current quad |
-| `gr_first` | 1 | g = 0 |
-| `gr_last_g` | 1 | g = G-1: this granule completes its 16 outputs |
-| `gr_last_call` | 1 | last granule of the call: put TLAST on its last beat |
+| `[31:0]` | `s_a` | activation scale `s_a[g]` (fp32) |
+| `[63:32]` | `s_w` | weight scale of this granule (fp32, from its scale beat) |
+| `[65:64]` | `bank` | lane p = output tile 4q+p of the current quad |
+| `[66]` | `first` | g = 0 |
+| `[67]` | `last_g` | g = G-1: this granule completes its 16 outputs |
+| `[68]` | `last_call` | last granule of the call: put TLAST on its last beat |
+| `[71:69]` | | 0 |
 
-`t_c` is stable from `gr_valid` until the accept, and until the next
-`t_clear`, which the controller only sends after the accept. So an output
-stage can copy `t_c` on the accept edge without any timing rules of its own.
-An output stage may ignore fields it doesn't need (`raw_sums_out` uses only
-`gr_last_call`).
+`t_c` is stable from TVALID until the accept, and until the next `t_clear`,
+which the controller only sends after the accept. So an output stage can copy
+`t_c` on the accept edge without any timing rules of its own. An output stage
+may ignore fields it doesn't need (`raw_sums_out` uses only `last_call`).
 
 | File | What it is |
 | --- | --- |
 | `axi_controller.v` | The sequencer: IDLE, LOADA, SCALE, RUN, WAIT, HAND, NEXT, REL |
 | `dequant_accumulator.v` | FP8 output stage: fp32 convert, scale, accumulate over g; output FIFO; drives `m_res` |
 | `raw_sums_out.v` | Output stage for blocks without the decode: raw sums as int64; drives `m_res` |
+| `granule_desc.vh` | The descriptor's TDATA field positions (`include`d by the controller and both output stages) |
 | `fp32_funcs.vh` | The fp32 convert/multiply/add as functions (`include`d by `dequant_accumulator.v`) |
 | `tile_ref.v` | Reference tile with the same ports: row 0 only (decode), 16 DSPs. Use it to bring the chain up, then swap in the systolic tile |
 | `systolic_tile.v`, `pe_mac.v` | Systolic array of `pe_mac` PEs, ROWS x 16 (ROWS = 1 for decode) |
@@ -130,10 +136,10 @@ Save a copy of the project first: bwtest needs lane_checker.
 
 1. The RTL is already in this project's `memory_thing.srcs/sources_1/new`
    (benches in `sim_1/new`). If Sources doesn't list `dequant_accumulator.v`,
-   `raw_sums_out.v`, `fp32_funcs.vh` and the tile yet, Add Sources > Add Files
-   (leave "Copy sources into project" off) and mark `fp32_funcs.vh` as a
-   Verilog Header (Vivado finds the include next to the file, or mark it
-   Global Include). `axi_controller.v` and `activation_buffer.v` are listed
+   `raw_sums_out.v`, `fp32_funcs.vh`, `granule_desc.vh` and the tile yet, Add
+   Sources > Add Files (leave "Copy sources into project" off) and mark both
+   `.vh` files as Verilog Headers (Vivado finds the include next to the file,
+   or mark them Global Include). `axi_controller.v` and `activation_buffer.v` are listed
    already. Right-click the canvas > Add Module for the controller, the
    compute block, the output stage (`dequant_accumulator`) and the buffer.
 2. Delete `lane_checker_1`.
@@ -146,14 +152,13 @@ Save a copy of the project first: bwtest needs lane_checker.
 7. Controller to compute block, pin to pin: `t_valid`, `t_clear`, `t_a`, `t_b`
    (controller -> block) and `t_done` (block -> controller).
 8. Compute block to output stage: `t_c` (block -> output stage).
-9. Controller to output stage, pin to pin: `gr_valid`, `gr_sa`, `gr_sw`,
-   `gr_bank`, `gr_first`, `gr_last_g`, `gr_last_call` (controller -> output
-   stage) and `gr_ready` (output stage -> controller).
+9. Controller to output stage, one drag: `axi_controller_0/m_gr` ->
+   `dequant_accumulator_0/s_gr`.
 10. Every `aclk` to `pl_clk0`, every `aresetn` to `proc_sys_reset_0/peripheral_aresetn`.
    Leave `err` open, or put it on a System ILA.
 
 Coming from the earlier design (output stage inside the controller): refresh
-`axi_controller_0` (it loses `t_c` and `m_res`, gains `gr_*`), delete the old
+`axi_controller_0` (it loses `t_c` and `m_res`, gains `m_gr`), delete the old
 `axi_controller_0/m_res` -> S2MM and `t_c` -> controller nets, add
 `dequant_accumulator`, then do steps 5, 8 and 9.
 11. Validate, generate the bitstream, package it as before

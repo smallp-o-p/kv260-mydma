@@ -19,6 +19,8 @@ module tb_raw_sums_out;
     reg  [16*44-1:0] t_c = 0;
     reg              gr_valid = 0, gr_last_call = 0;
     wire             gr_ready;
+    // descriptor: only last_call (bit 68, granule_desc.vh) matters here; the rest is noise
+    wire [71:0]      gr_tdata = {3'b000, gr_last_call, 4'b1010, 64'hDEADBEEF_CAFEF00D};
     wire [127:0]     tdata;
     wire [15:0]      tkeep;
     wire             tvalid, tlast;
@@ -27,8 +29,7 @@ module tb_raw_sums_out;
 
     raw_sums_out dut (
         .aclk(clk), .aresetn(rstn), .t_c(t_c),
-        .gr_valid(gr_valid), .gr_ready(gr_ready), .gr_sa(32'd0), .gr_sw(32'd0), .gr_bank(2'd0),
-        .gr_first(1'b0), .gr_last_g(1'b0), .gr_last_call(gr_last_call),
+        .s_gr_tdata(gr_tdata), .s_gr_tvalid(gr_valid), .s_gr_tready(gr_ready),
         .m_res_tdata(tdata), .m_res_tkeep(tkeep), .m_res_tlast(tlast),
         .m_res_tvalid(tvalid), .m_res_tready(tready));
 

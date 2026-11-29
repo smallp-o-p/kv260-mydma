@@ -5,12 +5,13 @@
 //
 //   activation_buffer --rd_*--> [ controller ] --t_valid/t_clear/t_a/t_b--> compute block
 //   weight lanes s_w0..3 -----> [            ] <--t_done--------------------      |
-//                               [            ] --gr_* (granule descriptor)--> output stage --> axi_dma_4 S2MM
-//                               [            ] <--gr_ready------------------      ^ t_c
+//                               [            ] --m_gr (granule descriptor)--> output stage --> axi_dma_4 S2MM
+//                                                                                 ^ t_c
 //
 // The output stage (dequant_accumulator.v for the FP8 path, raw_sums_out.v
 // for blocks that need no decode) takes the block's t_c when it accepts the
-// descriptor, and owns the S2MM stream.
+// descriptor, and owns the S2MM stream. The descriptor's fields are in
+// granule_desc.vh.
 //
 // Per LINEAR call:
 //   * The buffer holds x as 8G words (16 codes per word, G = K/128), then
@@ -36,7 +37,7 @@ module axi_controller #(
     parameter ADDR_WIDTH = 12
 )(
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_w0:s_w1:s_w2:s_w3, ASSOCIATED_RESET aresetn" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_w0:s_w1:s_w2:s_w3:m_gr, ASSOCIATED_RESET aresetn" *)
     input  wire aclk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -57,15 +58,10 @@ module axi_controller #(
     output wire [AXI_STREAM_DATA_BITS-1:0] t_b,      // 16 x 8-bit, column c in byte c
     input  wire                            t_done,   // no step in flight: t_c is final
 
-    // ---- granule descriptor to the output stage (valid/ready) ----
-    output wire                            gr_valid,     // this granule's t_c is final
-    input  wire                            gr_ready,     // the output stage took it (and t_c)
-    output wire [31:0]                     gr_sa,        // activation scale s_a[g]
-    output wire [31:0]                     gr_sw,        // weight scale of this granule
-    output wire [1:0]                      gr_bank,      // lane p = output tile 4q+p
-    output wire                            gr_first,     // g = 0
-    output wire                            gr_last_g,    // g = G-1: the outputs are complete
-    output wire                            gr_last_call, // last granule of the call
+    // ---- granule descriptor to the output stage (fields: granule_desc.vh) ----
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_gr TDATA" *)  output wire [71:0] m_gr_tdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_gr TVALID" *) output wire        m_gr_tvalid,  // this granule's t_c is final
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_gr TREADY" *) input  wire        m_gr_tready,  // the output stage took it (and t_c)
 
     // ---- sticky error: bad beat_count or misplaced TLAST (ILA / LED).
     //      A bad beat_count releases the buffer without running the call,
@@ -107,7 +103,7 @@ module axi_controller #(
                      SCALE = 3'd2,   // pop lane p's scale beat
                      RUN   = 3'd3,   // 128 steps: pop a row, feed the tile
                      WAIT  = 3'd4,   // wait for the tile's t_done
-                     HAND  = 3'd5,   // send the granule descriptor, wait for gr_ready
+                     HAND  = 3'd5,   // send the granule descriptor on m_gr, wait for TREADY
                      NEXT  = 3'd6,   // loop bookkeeping: next lane / group / quad / done
                      REL   = 3'd7;   // hand the buffer back
     reg [2:0] current_state;
@@ -198,13 +194,16 @@ module axi_controller #(
     // accepts, so the block is free for the next granule straight away. It
     // sends the results itself, TLAST on the call's last beat.
     // ------------------------------------------------------------------
-    assign gr_valid     = (current_state == HAND);
-    assign gr_sa        = s_a;
-    assign gr_sw        = s_w;
-    assign gr_bank      = p;
-    assign gr_first     = (g == 5'd0);
-    assign gr_last_g    = (g == G - 1'b1);
-    assign gr_last_call = (p == 2'd3) && gr_last_g && saw_tlast;
+    `include "granule_desc.vh"
+    wire last_g = (g == G - 1'b1);
+    assign m_gr_tvalid                 = (current_state == HAND);
+    assign m_gr_tdata[GR_SA +: 32]     = s_a;
+    assign m_gr_tdata[GR_SW +: 32]     = s_w;
+    assign m_gr_tdata[GR_BANK +: 2]    = p;
+    assign m_gr_tdata[GR_FIRST]        = (g == 5'd0);
+    assign m_gr_tdata[GR_LAST_G]       = last_g;
+    assign m_gr_tdata[GR_LAST_CALL]    = (p == 2'd3) && last_g && saw_tlast;
+    assign m_gr_tdata[GR_W-1:GR_LAST_CALL+1] = 0;
 
     // ------------------------------------------------------------------
     // The state machine: everything registered lives here.
@@ -287,7 +286,7 @@ module axi_controller #(
             WAIT: if (t_done) current_state <= HAND;
 
             // Wait until the output stage takes the granule (it copies t_c).
-            HAND: if (gr_ready) current_state <= NEXT;
+            HAND: if (m_gr_tready) current_state <= NEXT;
 
             // The loop bookkeeping:
             //   next lane -> SCALE (same group, A_REG reused)
