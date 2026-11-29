@@ -1,6 +1,17 @@
 `timescale 1ns / 1ps
-// level2.v - fp8_golden.py's level 2 on chip: turns each granule's 16 exact
-// integer sums into fp32 and accumulates them over the K-groups.
+// dequant_accumulator.v - output stage for the FP8 path (fp8_golden.py's
+// "level 2"): dequantizes each granule's 16 exact integer sums to fp32 with
+// the granule's scales, accumulates them over the K-groups, and streams the
+// finished fp32 results to S2MM.
+//
+//   compute block --t_c (16 x 44-bit sums)-----------> [ dequant_accumulator ] --m_res--> axi_dma_4 S2MM
+//   axi_controller --granule descriptor (gr_*)-------> [                     ]
+//                  <--gr_ready-------------------------
+//
+// It latches t_c together with the descriptor on the accept edge
+// (gr_valid && gr_ready). That is safe because the compute block holds t_c
+// until the next t_clear, and the controller only sends t_clear after the
+// descriptor has been accepted.
 //
 // For every output column c of every granule (lane/bank p, group g):
 //     p_c = fp32(sum_c) * 2^-18          (one rounding; the 2^-18 is exact)
@@ -15,35 +26,44 @@
 // Timing: a granule is accepted only when idle, then its 16 values go through
 // a 16-stage pipeline, one per clock: convert (4), multiply (3), acc read (1),
 // add (8). Each stage is a few LUTs deep so it meets 250 MHz. About 35 clocks
-// per granule; a granule takes 130+ to compute, so level 2 never slows the
+// per granule; a granule takes 130+ to compute, so this stage never slows the
 // controller down.
 // Output back-pressure: a granule that will produce output is accepted only
 // if the output FIFO has room for its 4 beats, counting beats already promised.
 
-module level2 #(
+module dequant_accumulator #(
     parameter OUT_DEPTH = 16          // output FIFO, in 128-bit beats (multiple of 4)
 )(
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_res, ASSOCIATED_RESET aresetn" *)
     input  wire           aclk,
+    (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST" *)
+    (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
     input  wire           aresetn,
 
-    // one granule from the controller (valid/ready handshake)
-    input  wire           in_valid,
-    output wire           in_ready,
-    input  wire [16*44-1:0] in_sums,  // row 0's 16 sums, column c in [44c +: 44]
-    input  wire [31:0]    in_sa,      // activation scale s_a[g]
-    input  wire [31:0]    in_sw,      // weight scale from the granule's scale beat
-    input  wire [1:0]     in_bank,    // lane p = which of the quad's 4 output tiles
-    input  wire           in_first_g, // g = 0: start from +0.0
-    input  wire           in_last_g,  // g = G-1: send the results
-    input  wire           in_last_call, // last granule of the call: TLAST on its last beat
+    // ---- from the compute block ----
+    input  wire [16*44-1:0] t_c,          // row 0's 16 sums, column c in [44c +: 44]
 
-    // fp32 results to S2MM
-    output wire [127:0]   m_tdata,
-    output wire           m_tvalid,
-    output wire           m_tlast,
-    input  wire           m_tready
+    // ---- granule descriptor from axi_controller (valid/ready) ----
+    input  wire           gr_valid,
+    output wire           gr_ready,
+    input  wire [31:0]    gr_sa,          // activation scale s_a[g]
+    input  wire [31:0]    gr_sw,          // weight scale from the granule's scale beat
+    input  wire [1:0]     gr_bank,        // lane p = which of the quad's 4 output tiles
+    input  wire           gr_first,       // g = 0: start from +0.0
+    input  wire           gr_last_g,      // g = G-1: send the results
+    input  wire           gr_last_call,   // last granule of the call: TLAST on its last beat
+
+    // ---- fp32 results to axi_dma_4 S2MM ----
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TDATA" *)  output wire [127:0] m_res_tdata,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TKEEP" *)  output wire [15:0]  m_res_tkeep,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TLAST" *)  output wire         m_res_tlast,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TVALID" *) output wire         m_res_tvalid,
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TREADY" *) input  wire         m_res_tready
 );
     `include "fp32_funcs.vh"
+
+    assign m_res_tkeep = 16'hFFFF;
 
     localparam [1:0] S_IDLE = 2'd0, S_SC1 = 2'd1, S_SC2 = 2'd2, S_RUN = 2'd3;
     reg [1:0] st;
@@ -58,19 +78,19 @@ module level2 #(
 
     // ---------------- output credits ----------------
     reg  [5:0] committed;                    // beats promised to the FIFO and not yet sent
-    wire       out_beat = m_tvalid && m_tready;
-    assign in_ready = (st == S_IDLE) && (committed + 6'd4 <= OUT_DEPTH);
-    wire   accept   = in_valid && in_ready;
+    wire       out_beat = m_res_tvalid && m_res_tready;
+    assign gr_ready = (st == S_IDLE) && (committed + 6'd4 <= OUT_DEPTH);
+    wire   accept   = gr_valid && gr_ready;
 
     always @(posedge aclk) begin
         if (!aresetn) begin
             st <= S_IDLE; c <= 4'd0; committed <= 6'd0;
         end else begin
-            committed <= committed + ((accept && in_last_g) ? 6'd4 : 6'd0) - (out_beat ? 6'd1 : 6'd0);
+            committed <= committed + ((accept && gr_last_g) ? 6'd4 : 6'd0) - (out_beat ? 6'd1 : 6'd0);
             case (st)
             S_IDLE: if (accept) begin
-                sums_r <= in_sums; sa_r <= in_sa; sw_r <= in_sw; bank_r <= in_bank;
-                first_r <= in_first_g; lastg_r <= in_last_g; lastcall_r <= in_last_call;
+                sums_r <= t_c; sa_r <= gr_sa; sw_r <= gr_sw; bank_r <= gr_bank;
+                first_r <= gr_first; lastg_r <= gr_last_g; lastcall_r <= gr_last_call;
                 st <= S_SC1;
             end
             S_SC1: begin s_h <= fp_mul1(sa_r, sw_r); st <= S_SC2; end
@@ -169,7 +189,7 @@ module level2 #(
         end
     end
 
-    assign m_tvalid = (count != 0);
-    assign m_tdata  = fifo[rp][127:0];
-    assign m_tlast  = fifo[rp][128];
+    assign m_res_tvalid = (count != 0);
+    assign m_res_tdata = fifo[rp][127:0];
+    assign m_res_tlast = fifo[rp][128];
 endmodule

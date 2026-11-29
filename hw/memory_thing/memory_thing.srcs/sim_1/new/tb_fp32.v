@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 // tb_fp32.v - checks fp32_funcs.vh against numpy (vectors from gen_fp_vectors.py),
-// and that the staged cvt/add chains level2.v uses give the same bits.
+// and that the staged cvt/add chains dequant_accumulator.v uses give the same bits.
 //   python3 gen_fp_vectors.py fpvec && iverilog -g2005 -I ../../sources_1/new -o tbfp tb_fp32.v && vvp tbfp +dir=fpvec
 module tb_fp32;
     `include "fp32_funcs.vh"

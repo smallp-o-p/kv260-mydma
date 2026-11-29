@@ -1,10 +1,10 @@
-// fp32_funcs.vh - the three fp32 operations level 2 needs, as Verilog
+// fp32_funcs.vh - the three fp32 operations dequant_accumulator.v needs, as Verilog
 // functions, each split in two halves so a register can sit between them.
 // `include this inside a module.
 //
 // All results are IEEE-754 binary32 with round-to-nearest-even, matching
 // numpy's float32 bit for bit, with one exception: denormals are flushed to
-// zero (inputs and results), like Xilinx's Floating-Point IP. Level 2 never
+// zero (inputs and results), like Xilinx's Floating-Point IP. dequant_accumulator never
 // gets near 1e-38, so this doesn't change any real result. No NaN or Inf
 // inputs are expected (scales are finite and positive).
 //
@@ -179,7 +179,7 @@ endfunction
 
 // =====================================================================
 // Finer stages, for 250 MHz (Nov 27). Same arithmetic as the functions
-// above, cut into pieces with a register between each. level2.v uses these;
+// above, cut into pieces with a register between each. dequant_accumulator.v uses these;
 // tb_fp32.v checks that each chain gives exactly the same bits.
 //
 //   cvt : fp_cvt_a -> fp_cvt_b -> fp_cvt_c -> fp_cvt2            (= fp_cvt2(fp_cvt1(x)))

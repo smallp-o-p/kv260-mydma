@@ -6,9 +6,9 @@ and a matmul controller in the PL that runs one LINEAR call (`y = W x`, FP8
 in, fp32 out) on the data they stream.
 
 ```
-DDR --> weight DMAs w0..w3 --> FIFOs ------------------------> axi_controller <--> tile
-DDR --> axi_dma_4 MM2S    --> activation_buffer ------------> axi_controller
-DDR <-- axi_dma_4 S2MM    <-- level2 (fp32 results) <-------- axi_controller
+DDR --> weight DMAs w0..w3 --> FIFOs ------------------------> axi_controller <--> compute block (tile)
+DDR --> axi_dma_4 MM2S    --> activation_buffer ------------> axi_controller          | t_c
+DDR <-- axi_dma_4 S2MM    <-- dequant_accumulator (fp32) <--- axi_controller (gr_*) <-+
 ```
 
 `mydma.ko` does not touch the DMA registers. AMD's in-kernel `xilinx_dma`
@@ -31,7 +31,7 @@ the board test for it is `app/lineartest.cpp`.
 | `app/bwtest.cpp` | Weight-lane bandwidth, checked through `lane_checker.v` |
 | `app/dmatest.cpp`, `app/dmatest_rw.cpp` | Loopback tests: `mmap` + `ioctl`, and the older `read()`/`write()` one |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
-| `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
+| `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v` (sequencer), `tile_ref.v` / `systolic_tile.v` + `pe_mac.v` (compute blocks), `dequant_accumulator.v` / `raw_sums_out.v` (output stages), `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v`. See `controller_README.md` there |
 | `hw/memory_thing/memory_thing.srcs/sim_1/new/` | Test benches and vector generators |
 | `hw/memthing_wrapper.bit`, `hw/memory_thing/multi_hp.bit` | Committed bitstreams that CI packages (see below) |
 | `hw/memory_thing.dts`, `hw/multi_hp.dts` | Device tree overlays: program the PL, describe the DMAs, bind `mydma` |

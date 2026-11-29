@@ -1,10 +1,16 @@
 `timescale 1ns / 1ps
-// axi_controller.v - matmul controller for one tile, level 2 on chip:
-// the board returns y = W x as fp32 (level2.v), bit-exact with fp8_golden.
+// axi_controller.v - matmul sequencer for one compute block. It feeds the
+// block and says when each granule's results are ready; it never touches the
+// results themselves.
 //
-//   activation_buffer --rd_*--> [ controller ] --t_*--> 16x16 tile
-//   weight lanes s_w0..3 -----> [            ] <--t_c-- (row 0 sums)
-//                               [            ] --m_res--> axi_dma_4 S2MM
+//   activation_buffer --rd_*--> [ controller ] --t_valid/t_clear/t_a/t_b--> compute block
+//   weight lanes s_w0..3 -----> [            ] <--t_done--------------------      |
+//                               [            ] --gr_* (granule descriptor)--> output stage --> axi_dma_4 S2MM
+//                               [            ] <--gr_ready------------------      ^ t_c
+//
+// The output stage (dequant_accumulator.v for the FP8 path, raw_sums_out.v
+// for blocks that need no decode) takes the block's t_c when it accepts the
+// descriptor, and owns the S2MM stream.
 //
 // Per LINEAR call:
 //   * The buffer holds x as 8G words (16 codes per word, G = K/128), then
@@ -12,22 +18,25 @@
 //     beat_count = 9G, and G comes from it: there is no header.
 //   * Weights arrive as granules: 1 scale beat + 128 rows (one k each).
 //     Order: for quad, for g, for lane p = 0..3 (see fp8_golden.py).
-//   * For every granule the tile gets 128 steps, then its 16 row-0 sums go
-//     to level 2, which sends the N fp32 results (4 per beat, ascending n)
+//   * For every granule the block gets 128 steps, then the controller sends
+//     a granule descriptor (scales, lane, first/last group, last of call)
+//     and waits until the output stage accepts it.
 //   * The call ends after lane 3's granule whose last row carries TLAST.
-//   * The tile has no start/end markers: t_clear zeroes its sums before a
+//   * The block has no start/end markers: t_clear zeroes its sums before a
 //     granule's 128 steps, and after the last step the controller waits
-//     for the tile's t_done (no step in flight), then reads t_c.
+//     for the block's t_done (no step in flight) before sending the
+//     descriptor. t_clear for the next granule only comes after the
+//     descriptor was accepted, so t_c is stable while the output stage
+//     latches it.
 //
 // See the "Matmul controller sketch" doc for the full design.
 
 module axi_controller #(
     parameter AXI_STREAM_DATA_BITS = 128,
-    parameter ADDR_WIDTH = 12,
-    parameter N = 16                       // tile width (outputs per granule); only 16 works
+    parameter ADDR_WIDTH = 12
 )(
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aclk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_w0:s_w1:s_w2:s_w3:m_res, ASSOCIATED_RESET aresetn" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_w0:s_w1:s_w2:s_w3, ASSOCIATED_RESET aresetn" *)
     input  wire aclk,
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 aresetn RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -42,12 +51,21 @@ module axi_controller #(
     output wire [ADDR_WIDTH-1:0]           rd_addr,
     output reg                             rel,
 
-    // ---- tile (plain wires, no AXI) ----
+    // ---- compute block (plain wires, no AXI) ----
     output wire                            t_valid, t_clear,
     output wire [AXI_STREAM_DATA_BITS-1:0] t_a,      // 16 x 8-bit, row i in byte i
     output wire [AXI_STREAM_DATA_BITS-1:0] t_b,      // 16 x 8-bit, column c in byte c
-    input  wire [N*44-1:0]                 t_c,      // row 0's sums (decode only)
     input  wire                            t_done,   // no step in flight: t_c is final
+
+    // ---- granule descriptor to the output stage (valid/ready) ----
+    output wire                            gr_valid,     // this granule's t_c is final
+    input  wire                            gr_ready,     // the output stage took it (and t_c)
+    output wire [31:0]                     gr_sa,        // activation scale s_a[g]
+    output wire [31:0]                     gr_sw,        // weight scale of this granule
+    output wire [1:0]                      gr_bank,      // lane p = output tile 4q+p
+    output wire                            gr_first,     // g = 0
+    output wire                            gr_last_g,    // g = G-1: the outputs are complete
+    output wire                            gr_last_call, // last granule of the call
 
     // ---- sticky error: bad beat_count or misplaced TLAST (ILA / LED).
     //      A bad beat_count releases the buffer without running the call,
@@ -77,14 +95,7 @@ module axi_controller #(
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_w3 TKEEP" *)  input  wire [AXI_STREAM_DATA_BITS/8-1:0] s_w3_tkeep,
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_w3 TLAST" *)  input  wire                              s_w3_tlast,
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_w3 TVALID" *) input  wire                              s_w3_tvalid,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_w3 TREADY" *) output wire                              s_w3_tready,
-
-    // ---- results to axi_dma_4 S2MM ----
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TDATA" *)  output wire [AXI_STREAM_DATA_BITS-1:0]   m_res_tdata,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TKEEP" *)  output wire [AXI_STREAM_DATA_BITS/8-1:0] m_res_tkeep,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TLAST" *)  output wire                              m_res_tlast,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TVALID" *) output wire                              m_res_tvalid,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TREADY" *) input  wire                              m_res_tready
+    (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_w3 TREADY" *) output wire                              s_w3_tready
 );
     localparam W = AXI_STREAM_DATA_BITS;
 
@@ -96,7 +107,7 @@ module axi_controller #(
                      SCALE = 3'd2,   // pop lane p's scale beat
                      RUN   = 3'd3,   // 128 steps: pop a row, feed the tile
                      WAIT  = 3'd4,   // wait for the tile's t_done
-                     HAND  = 3'd5,   // hand the 16 sums to level 2
+                     HAND  = 3'd5,   // send the granule descriptor, wait for gr_ready
                      NEXT  = 3'd6,   // loop bookkeeping: next lane / group / quad / done
                      REL   = 3'd7;   // hand the buffer back
     reg [2:0] current_state;
@@ -183,21 +194,17 @@ module axi_controller #(
     assign t_a     = {{(W-8){1'b0}}, A_REG[8*kk +: 8]};      // decode: only row 0 = x[k]
 
     // ------------------------------------------------------------------
-    // Level 2 copies the 16 sums when it accepts the granule (HAND), so the
-    // tile is free for the next granule straight away. It sends the fp32
-    // results itself, TLAST on the call's last beat.
+    // Granule descriptor: valid in HAND. The output stage copies t_c when it
+    // accepts, so the block is free for the next granule straight away. It
+    // sends the results itself, TLAST on the call's last beat.
     // ------------------------------------------------------------------
-    wire last_granule = (p == 2'd3) && (g == G - 1'b1) && saw_tlast;
-    wire l2_ready;
-    assign m_res_tkeep = {(W/8){1'b1}};
-
-    level2 l2 (
-        .aclk(aclk), .aresetn(aresetn),
-        .in_valid(current_state == HAND), .in_ready(l2_ready),
-        .in_sums(t_c), .in_sa(s_a), .in_sw(s_w), .in_bank(p),
-        .in_first_g(g == 5'd0), .in_last_g(g == G - 1'b1), .in_last_call(last_granule),
-        .m_tdata(m_res_tdata), .m_tvalid(m_res_tvalid), .m_tlast(m_res_tlast),
-        .m_tready(m_res_tready));
+    assign gr_valid     = (current_state == HAND);
+    assign gr_sa        = s_a;
+    assign gr_sw        = s_w;
+    assign gr_bank      = p;
+    assign gr_first     = (g == 5'd0);
+    assign gr_last_g    = (g == G - 1'b1);
+    assign gr_last_call = (p == 2'd3) && gr_last_g && saw_tlast;
 
     // ------------------------------------------------------------------
     // The state machine: everything registered lives here.
@@ -274,12 +281,13 @@ module axi_controller #(
             end
 
             // The last step was taken on edge T, which also entered WAIT, so
-            // from the clock after T the tile shows t_done = 0 until that step
-            // is in t_c. Level 2 copies t_c on the edge after HAND, when it's final.
+            // from the clock after T the block shows t_done = 0 until that step
+            // is in t_c. The output stage copies t_c on the edge after HAND
+            // starts at the earliest, when it's final.
             WAIT: if (t_done) current_state <= HAND;
 
-            // Wait until level 2 takes the granule (it copies the sums).
-            HAND: if (l2_ready) current_state <= NEXT;
+            // Wait until the output stage takes the granule (it copies t_c).
+            HAND: if (gr_ready) current_state <= NEXT;
 
             // The loop bookkeeping:
             //   next lane -> SCALE (same group, A_REG reused)
