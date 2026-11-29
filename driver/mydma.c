@@ -87,10 +87,10 @@
  * the DMA's length register allows (2^width - 1 bytes) would be silently
  * truncated. 16383 is safe for the default 14-bit register.
  */
-static unsigned int max_xfer = 16383;
+static unsigned int max_xfer = 1048576;
 module_param(max_xfer, uint, 0444);
 MODULE_PARM_DESC(max_xfer,
-                 "Max bytes per read()/write() (default 16383, max 1 MiB)");
+                 "Max bytes per read()/write() (default 1048576, max 1 MiB)");
 
 static unsigned int wbuf_mb = 16u;
 module_param(wbuf_mb, uint, 0444);
