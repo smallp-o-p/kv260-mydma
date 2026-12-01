@@ -46,9 +46,14 @@ class BoardBackend:
         self.cursor = 0                  # next free byte in every lane buffer
         self.tx = np.frombuffer(self.dma.tx, np.uint8)
         self.rx = np.frombuffer(self.dma.rx, np.float32)
+        self.tx_t = torch.frombuffer(self.dma.tx, dtype=torch.uint8)     # same memory, torch views
+        self.tx_f = torch.frombuffer(self.dma.tx, dtype=torch.float32)
+        self.rx_t = torch.frombuffer(self.dma.rx, dtype=torch.float32)
         self.calls = 0                   # stats for run_qwen.py
         self.ioctl_s = 0.0
         self.weights_ns = 0
+        self.quant_s = 0.0               # run_t(): quantizing + writing tx
+        self.copy_s = 0.0                # run_t(): reading results out of rx
 
     def upload(self, codes: np.ndarray, scale_inv: np.ndarray) -> int:
         N, K = codes.shape
@@ -86,6 +91,40 @@ class BoardBackend:
             out[m] = self.rx[:N]
         return out
 
+    def run_t(self, handle, x: torch.Tensor) -> torch.Tensor:
+        """Same as run(), from FP32 activations [M, K] as a torch tensor: quantizes
+        with quantize_act_t() and writes codes and scale beats straight into tx."""
+        N, K, off, n = self.w[handle]
+        t0 = time.perf_counter()
+        codes, beats = quantize_act_t(x)                     # [M, K] uint8, [M, G, 4] fp32
+        M, G = beats.shape[0], beats.shape[1]
+        act_bytes = K + 16 * G
+        tx_codes = self.tx_t[:K]
+        tx_beats = self.tx_f[K // 4:act_bytes // 4]
+        out = torch.empty(M, N)
+        rx = self.rx_t[:N]
+        dt_q = dt_io = dt_c = 0.0
+        for m in range(M):
+            tx_codes.copy_(codes[m])
+            tx_beats.copy_(beats[m].reshape(-1))
+            t1 = time.perf_counter()
+            got = self.dma.stream(off, n, act_bytes, 4 * N)
+            t2 = time.perf_counter()
+            self.weights_ns += self.dma.args.elapsed_ns
+            if got != 4 * N:
+                raise RuntimeError(f"got {got} result bytes, expected {4 * N}")
+            out[m].copy_(rx)
+            t3 = time.perf_counter()
+            dt_q += t1 - t0
+            dt_io += t2 - t1
+            dt_c += t3 - t2
+            t0 = t3
+        self.calls += M
+        self.quant_s += dt_q
+        self.ioctl_s += dt_io
+        self.copy_s += dt_c
+        return out
+
 
 class GoldenBackend:
     """Bit-exact emulation of the PL: returns exactly the bits the board must return."""
@@ -100,6 +139,36 @@ class GoldenBackend:
     def run(self, handle, a_codes, a_scale):
         codes, s = self.w[handle]
         return g.golden_linear_q(a_codes, a_scale, codes, s)
+
+
+def quantize_act_t(x: torch.Tensor):
+    """fp8_golden.quantize_act() in torch, bit for bit (run_qwen.py --selftest checks
+    it on the board): x FP32 [M, K] -> (codes uint8 [M, K], beats FP32 [M, G, 4])
+    where beats[m, g] = (s_a[m, g], 0, 0, 0) is the 16-byte scale beat the PL reads."""
+    M, K = x.shape
+    G = K // g.GROUP
+    xg = x.reshape(M, G, g.GROUP)
+    amax = xg.abs().amax(-1)
+    s = torch.where(amax > 0, amax / _E4M3_MAX, _ONE)
+    y = (xg / s.unsqueeze(-1)).clamp_(-g.E4M3_MAX, g.E4M3_MAX)
+    codes = y.to(torch.float8_e4m3fn).view(torch.uint8).reshape(M, K)
+    beats = torch.zeros(M, G, 4)
+    beats[:, :, 0] = s
+    return codes, beats
+
+
+_E4M3_MAX = torch.tensor(g.E4M3_MAX, dtype=torch.float32)    # tensors, so the divide is a true FP32 divide
+_ONE = torch.tensor(1.0, dtype=torch.float32)
+
+
+def linear_t(backend, handle, x: torch.Tensor) -> torch.Tensor:
+    """FP32 [M, K] -> FP32 [M, N] through any backend."""
+    x = x.detach().to(torch.float32).contiguous()
+    run_t = getattr(backend, "run_t", None)
+    if run_t is not None:
+        return run_t(handle, x)
+    a, sa = g.quantize_act(x.numpy())
+    return torch.from_numpy(backend.run(handle, a, sa))
 
 
 def make_backend(backend):
@@ -118,8 +187,7 @@ def make_backend(backend):
 
 def _run(backend, handle, x2: torch.Tensor) -> torch.Tensor:
     """x2: [M, K] -> float32 [M, N]. Activation quantization happens here, on the PS."""
-    a, sa = g.quantize_act(x2.detach().float().cpu().numpy())
-    return torch.from_numpy(backend.run(handle, a, sa))
+    return linear_t(backend, handle, x2)
 
 
 class AccelLinear(nn.Module):
@@ -154,7 +222,8 @@ class FusedAccelLinear:
         self._key, self._y, self._left = None, None, 0
 
     def get(self, x, i):
-        key = (x.data_ptr(), x._version, tuple(x.shape))
+        # inference_mode tensors have no version counter; _left still forces a rerun per input
+        key = (x.data_ptr(), None if x.is_inference() else x._version, tuple(x.shape))
         if key != self._key or self._left == 0:
             self._y = _run(self.backend, self.handle, x.reshape(-1, self.in_features))
             self._key, self._left = key, len(self.bounds) - 1
@@ -249,6 +318,7 @@ def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=tor
     else:
         sd["lm_head.weight"] = head
     model.load_state_dict(sd, strict=False, assign=True)
+    model.to(dtype)                      # assign=True kept the checkpoint's BF16; honour dtype
 
     # rotary inv_freq is a non-persistent buffer: rebuild it on CPU
     model.model.rotary_emb = type(model.model.rotary_emb)(config=cfg)

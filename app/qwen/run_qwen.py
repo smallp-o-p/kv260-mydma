@@ -10,6 +10,9 @@ On the board:
     sudo -E python3 run_qwen.py --model /var/lib/docker/work/models/qwen3-fp8 \\
         --prompt "The capital of France is" -n 16
 
+Decoding uses the lean decoder in lean_qwen.py (FP32 on the CPU, preallocated KV
+cache, no generate()). --hf runs transformers' generate() instead, for comparison.
+--profile [N] adds a cProfile of the generation (top N functions by own time).
 --backend golden runs the bit-exact software model instead of the board (any machine).
 """
 from __future__ import annotations
@@ -26,24 +29,52 @@ import numpy as np
 import fp8_golden as g
 
 
+def check_quantizer(rng):
+    """accel_qwen.quantize_act_t (torch) must match fp8_golden.quantize_act (numpy)
+    bit for bit, on this machine's torch build. Includes ties and subnormals."""
+    import torch
+    from accel_qwen import quantize_act_t
+    K = 1024
+    rows = [rng.standard_normal(K) * 10.0 ** rng.uniform(-6, 4) for _ in range(60)]
+    rows.append(np.zeros(K))
+    rows.append(np.r_[rng.standard_normal(K - 1) * 1e-3, -1e3])
+    vals = g.E4M3_TO_F64[np.r_[0:127, 128:255]]              # every finite code ...
+    mids = (vals[:-1] + vals[1:]) / 2                         # ... and every tie between them
+    t = np.r_[vals, mids, -mids, [448.0]]
+    rows.append(np.resize(t, 4 * K)[:K])
+    rows.append(np.resize(t, 4 * K)[K:2 * K])
+    rows.append(np.resize(t, 4 * K)[2 * K:3 * K])
+    x = np.array(rows, np.float32)
+    a, sa = g.quantize_act(x)
+    codes, beats = quantize_act_t(torch.from_numpy(x))
+    bad = int(np.count_nonzero(codes.numpy() != a)) + \
+        int(np.count_nonzero(beats[:, :, 0].numpy().view(np.uint32) != sa.view(np.uint32))) + \
+        int(np.count_nonzero(beats[:, :, 1:].numpy()))
+    print(f"torch activation quantizer: {bad} of {a.size + sa.size} values differ from the golden model")
+    return bad == 0
+
+
 def selftest(dev):
     """Two random matrices through the board, every output bit checked against the
-    golden model. The second one sits at a non-zero offset in the lane buffers."""
+    golden model. The second one sits at a non-zero offset in the lane buffers.
+    Both paths into the board are checked: run() (numpy) and run_t() (torch)."""
+    import torch
     from accel_qwen import BoardBackend
     rng = np.random.default_rng(0)
+    ok = check_quantizer(rng)
     be = BoardBackend(dev)
-    ok = True
     for N, K in ((1024, 1024), (1024, 3072)):
         w = rng.standard_normal((N, K)).astype(np.float32) * 0.05
         codes, s = g.quantize_weight_blockwise(w)
         h = be.upload(codes, s)
-        a, sa = g.quantize_act(rng.standard_normal((2, K)).astype(np.float32))
-        got = be.run(h, a, sa)
+        x = rng.standard_normal((2, K)).astype(np.float32)
+        a, sa = g.quantize_act(x)
         exp = g.golden_linear_q(a, sa, codes, s)
-        bad = int(np.count_nonzero(got.view(np.uint32) != exp.view(np.uint32)))
         off = be.w[h][2]
-        print(f"{N}x{K} at offset {off}: {bad} of {got.size} outputs wrong")
-        ok &= bad == 0
+        for name, got in (("run", be.run(h, a, sa)), ("run_t", be.run_t(h, torch.from_numpy(x)).numpy())):
+            bad = int(np.count_nonzero(got.view(np.uint32) != exp.view(np.uint32)))
+            print(f"{N}x{K} at offset {off}, {name}: {bad} of {got.size} outputs wrong")
+            ok &= bad == 0
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -58,44 +89,85 @@ def generate(args):
 
     t = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(args.model)
-    model = load_qwen3_fp8(args.model, backend=backend, lm_head_fp8=not args.cpu_lm_head)
+    model = load_qwen3_fp8(args.model, backend=backend, lm_head_fp8=not args.cpu_lm_head,
+                           dtype=torch.float32 if args.fp32 else torch.bfloat16)
+    lean = None
+    if not args.hf:
+        from lean_qwen import LeanQwen3
+        lean = LeanQwen3(model)
     load_s = time.perf_counter() - t
-    print(f"loaded in {load_s:.1f} s, {accel_calls_per_token(model)} accelerator calls per token")
-    if isinstance(backend, BoardBackend):
-        print(f"weights use {backend.cursor / 2**20:.1f} of {backend.dma.lane_bytes >> 20} MB per lane")
-
-    stamps = []
-
-    class Timed(TextStreamer):
-        def put(self, value):
-            stamps.append(time.perf_counter())
-            super().put(value)
+    print(f"loaded in {load_s:.1f} s, {accel_calls_per_token(model)} accelerator calls per token, "
+          f"{'transformers generate()' if lean is None else 'lean decoder'}")
+    b = model.backend
+    if isinstance(b, BoardBackend):
+        print(f"weights use {b.cursor / 2**20:.1f} of {b.dma.lane_bytes >> 20} MB per lane")
 
     enc = tok(args.prompt, return_tensors="pt")
-    ids = {k: enc[k] for k in ("input_ids", "attention_mask") if k in enc}
-    n_prompt = ids["input_ids"].shape[1]
-    b = model.backend
-    calls0 = getattr(b, "calls", 0)
-    t0 = time.perf_counter()
-    with torch.no_grad():
-        out = model.generate(**ids, max_new_tokens=args.n, do_sample=False,
-                             streamer=Timed(tok, skip_prompt=True))
-    total = time.perf_counter() - t0
-    n_new = out.shape[1] - n_prompt
+    n_prompt = enc["input_ids"].shape[1]
+    stamps = []                       # one per new token: stamps[0] = end of prefill
+    t_stats = {k: getattr(b, k, 0) for k in ("calls", "ioctl_s", "weights_ns", "quant_s", "copy_s")}
 
-    # stamps[0] = prompt echoed, stamps[1] = first new token (prefill), then one per decode step
+    if lean is None:
+        class Timed(TextStreamer):
+            def put(self, value):
+                if self.next_tokens_are_prompt is False:     # skip the prompt echo
+                    stamps.append(time.perf_counter())
+                super().put(value)
+
+        def run():
+            ids = {k: enc[k] for k in ("input_ids", "attention_mask") if k in enc}
+            with torch.inference_mode():
+                out = model.generate(**ids, max_new_tokens=args.n, do_sample=False,
+                                     streamer=Timed(tok, skip_prompt=True))
+            return out.shape[1] - n_prompt
+    else:
+        eos = model.generation_config.eos_token_id
+        new = []
+
+        def run():
+            printed = 0
+
+            def show(t):
+                nonlocal printed
+                stamps.append(time.perf_counter())
+                new.append(t)
+                text = tok.decode(new, skip_special_tokens=True)
+                if not text.endswith("\ufffd"):            # wait for the rest of a multi-byte char
+                    print(text[printed:], end="", flush=True)
+                    printed = len(text)
+            lean.generate(enc["input_ids"][0], args.n, eos=eos, on_token=show)
+            return len(new)
+
+    prof = None
+    if args.profile:
+        import cProfile
+        prof = cProfile.Profile()
+    t0 = time.perf_counter()
+    if prof:
+        prof.enable()
+    n_new = run()
+    if prof:
+        prof.disable()
+    total = time.perf_counter() - t0
+
     print()
+    if stamps:
+        print(f"prefill ({n_prompt} tokens): {stamps[0] - t0:.2f} s")
     if len(stamps) >= 2:
-        print(f"prefill ({n_prompt} tokens): {stamps[1] - t0:.2f} s")
-    if len(stamps) >= 3:
-        steps = np.diff(stamps[1:])
+        steps = np.diff(stamps)
         print(f"decode: {steps.mean():.3f} s/token ({1 / steps.mean():.2f} tok/s) over {len(steps)} tokens")
     print(f"total: {total:.1f} s for {n_new} new tokens")
     if isinstance(b, BoardBackend) and n_new:
-        calls = b.calls - calls0
-        print(f"accelerator: {calls} calls, {b.ioctl_s:.2f} s inside STREAM "
-              f"({b.weights_ns / 1e9:.2f} s streaming weights), "
-              f"{total - b.ioctl_s:.2f} s on the CPU")
+        d = {k: getattr(b, k) - v for k, v in t_stats.items()}
+        acc = d["ioctl_s"] + d["quant_s"] + d["copy_s"]
+        print(f"accelerator: {d['calls']} calls, {d['ioctl_s']:.2f} s inside STREAM "
+              f"({d['weights_ns'] / 1e9:.2f} s streaming weights), "
+              f"{d['quant_s']:.2f} s quantizing into tx, {d['copy_s']:.2f} s reading rx; "
+              f"{total - acc:.2f} s everything else on the CPU")
+    if prof:
+        import pstats
+        print()
+        pstats.Stats(prof).sort_stats("tottime").print_stats(args.profile)
     return 0
 
 
@@ -108,6 +180,11 @@ def main():
     ap.add_argument("--cpu-lm-head", action="store_true", help="keep lm_head on the CPU in BF16")
     ap.add_argument("--dev", default="/dev/mydma")
     ap.add_argument("--selftest", action="store_true", help="check the board on two random matrices and exit")
+    ap.add_argument("--hf", action="store_true",
+                    help="decode with transformers generate() instead of the lean decoder (slower; for comparison)")
+    ap.add_argument("--fp32", action="store_true", help="with --hf: run the CPU side in FP32 instead of BF16")
+    ap.add_argument("--profile", type=int, nargs="?", const=30, default=0, metavar="N",
+                    help="cProfile the generation and print the top N functions by own time (default 30)")
     args = ap.parse_args()
     return selftest(args.dev) if args.selftest else generate(args)
 
