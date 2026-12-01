@@ -259,13 +259,6 @@ class BoardBackend:
 
         return len(self.w) - 1
 
-    def _make_resident(self, handle):
-            if getattr(self, "resident", None) != handle:
-                _, l, streams = self.w[handle]
-                for p, (_, mm) in enumerate(self.weight_lanes):
-                    mm[0:l] = streams[p]
-                self.resident = handle
-
     def run(self, handle, a_codes, a_scale):
         stream_cmd_args = MYDMA_stream_args()
         stream_cmd_args.mask = 0xF
