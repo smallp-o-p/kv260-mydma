@@ -100,6 +100,21 @@ dmesg | grep mydma          # "ready" plus one "w<i>=..." line per weight engine
 sudo ./lineartest           # one LINEAR call, N = K = 1024 (see the source for options)
 ```
 
+### Python packages for Qwen3 on the board
+
+The board has no internet, so the `wheels` workflow downloads every wheel
+`app/accel_qwen.py` needs (torch, transformers, numpy, ...; pinned in
+`app/requirements-board.txt` for CPython 3.9 / aarch64) into the
+`kv260-board-wheels` artifact. It runs when the requirements change, or by
+hand from the Actions tab.
+
+```bash
+scp -r kv260-board-wheels petalinux@<board-ip>:/var/lib/docker/work/
+# on the board (installs under /var/lib/docker/work, since / is a RAM tmpfs)
+sh /var/lib/docker/work/kv260-board-wheels/install_wheels.sh
+export PYTHONUSERBASE=/var/lib/docker/work/pyuser/.local
+```
+
 ## The DMA side
 
 - Four MM2S-only weight DMAs (`w0`..`w3` in the overlay), each feeding an
