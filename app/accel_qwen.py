@@ -18,7 +18,6 @@ Usage:
 from __future__ import annotations
 import time
 import threading
-from sympy.simplify.hyperexpand import try_lerchphi
 from typing import Tuple, Final
 import struct
 import array
@@ -242,21 +241,28 @@ class BoardBackend:
         streams = g.pack_weight_streams(codes, scale_inv, self.T, self.ports)
         N, K = codes.shape
 
-        for p, (_, mm) in enumerate(self.weight_lanes):
-          if(len(streams[p]) > len(mm)):
-              raise ValueError(f"lane {p} needs {len(streams[p])} bytes, buffer is {len(mm)} (wbuf_mb?)")
-          # Copy data from stream to weight lane?
-          mm[0:len(streams[p])] = streams[p]
+        if len(streams[0]) > len(self.weight_lanes[0][1]):
+            raise ValueError("bad")
 
-        self.w.append(((N, K), len(streams[0])))
-
+        self.w.append(((N, K), len(streams[0]), streams))
+        
         return len(self.w) - 1
+        
+
+    def _make_resident(self, handle):
+            if getattr(self, "resident", None) != handle:
+                _, l, streams = self.w[handle]
+                for p, (_, mm) in enumerate(self.weight_lanes):
+                    mm[0:l] = streams[p]
+                self.resident = handle
 
     def run(self, handle, a_codes, a_scale):
+        self._make_resident(handle)
+
         stream_cmd_args = MYDMA_stream_args()
         stream_cmd_args.mask = 0xF
         stream_cmd_args.flags = 0
-        (N, K), l = self.w[handle]
+        (N, K), l, _ = self.w[handle]
         G = K // 128
         M = a_codes.shape[0]
         out = np.empty((M, N), dtype=np.float32)
@@ -423,12 +429,21 @@ def load_qwen3_fp8(path, backend="golden", fuse=True, lm_head_fp8=True, dtype=to
     emb_key = "model.embed_tokens.weight"
     head = sd.get("lm_head.weight", sd[emb_key])        # tied in Qwen3-0.6B
     sd.pop("lm_head.weight", None)
+
     if lm_head_fp8:
         # Not FP8 in the checkpoint. Quantizing it the same way halves the
         # biggest single read per token (155 MB instead of 311 MB of BF16).
-        codes, s = g.quantize_weight_blockwise(head.float().numpy())
-        model.lm_head = AccelLinear(backend, codes, s)
+        N, K = head.shape
+        codes = np.empty((N, K), np.uint8)
+        s = np.empty((N // 128, K // 128), np.float32)
+        for r in range(0, N, 4096):                       # 4096 rows: about 200 MB peak per chunk
+            c, sc = g.quantize_weight_blockwise(head[r:r + 4096].float().numpy())
+            codes[r:r + len(c)] = c
+            s[r // 128:r // 128 + len(sc)] = sc
+
+    model.lm_head = AccelLinear(backend, codes, s)
     model.load_state_dict(sd, strict=False, assign=True)
+
     if not lm_head_fp8:
         model.lm_head.weight = model.model.embed_tokens.weight
     # rotary inv_freq is a non-persistent buffer: rebuild it on CPU
