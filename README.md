@@ -13,7 +13,7 @@ DDR <-- axi_dma_4 S2MM    <-- level2 (fp32 results) <-------- axi_controller
 
 `mydma.ko` does not touch the DMA registers. AMD's in-kernel `xilinx_dma`
 driver owns the hardware; `mydma` borrows its channels through the device
-tree and exposes them as `mmap` buffers plus `ioctl`s (and `read()`/`write()`).
+tree and exposes them as `mmap` buffers plus `ioctl`s.
 
 The controller, its tile contract and its simulation are described in
 [`controller_README.md`](hw/memory_thing/memory_thing.srcs/sources_1/new/controller_README.md);
@@ -28,8 +28,7 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/Makefile`, `driver/build.sh` | Kbuild file; script that fetches the matching kernel source and builds `mydma.ko` |
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
 | `app/lineartest.cpp` | One LINEAR call through the controller, every output checked |
-| `app/bwtest.cpp` | Weight-lane bandwidth, checked through `lane_checker.v` |
-| `app/dmatest.cpp`, `app/dmatest_rw.cpp` | Loopback tests: `mmap` + `ioctl`, and the older `read()`/`write()` one |
+| `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
 | `hw/memory_thing/memory_thing.srcs/sim_1/new/` | Test benches and vector generators |
@@ -62,7 +61,7 @@ On Ubuntu or WSL Ubuntu (the board itself needs no internet or tools):
 ```bash
 bash driver/build.sh                                    # -> driver/mydma.ko (first run clones ~1 GB into ~/kv260-kernel)
 APP=multi_hp bash hw/package.sh hw/memory_thing/multi_hp.bit   # -> out/multi_hp/{multi_hp.bit.bin, .dtbo, shell.json}
-make -C app                                             # -> app/dmatest, dmatest_rw, bwtest, lineartest (static ARM64)
+make -C app                                             # -> app/dmatest, lineartest (static ARM64)
 ```
 
 GitHub Actions runs these on every push (plus the `memory_thing` app from
@@ -90,7 +89,7 @@ cross compiler so C++ files use the ARM64 headers:
 ## Deploy and test on the board
 
 ```bash
-scp -r out/multi_hp driver/mydma.ko app/lineartest app/bwtest petalinux@<board-ip>:~/
+scp -r out/multi_hp driver/mydma.ko app/lineartest petalinux@<board-ip>:~/
 
 # on the board
 sudo cp -r ~/multi_hp /lib/firmware/xilinx/
@@ -111,13 +110,14 @@ sudo ./lineartest           # one LINEAR call, N = K = 1024 (see the source for 
 Driver: the weight engines are the optional channels `w0`..`w3` in
 `dma-names` (missing ones are skipped). Each gets a `wbuf_mb` MiB buffer
 (module parameter, default 16) mapped at `MYDMA_W_OFFSET(i)`.
-`MYDMA_STREAM_CMD` starts the chosen engines together and reports when each
-finished. With `MYDMA_STREAM_RESULTS` it also arms the activation S2MM for
-one result per lane. `MYDMA_INFO_CMD` says which engines exist.
+`MYDMA_STREAM_CMD` runs one whole call: it arms the activation S2MM for
+`rx_bytes` of results, sends `act_bytes` of activations from the tx buffer,
+starts the chosen weight engines together, and waits for all of it. It
+reports when each engine finished and how many result bytes arrived.
+`MYDMA_INFO_CMD` says which engines exist.
 
-`bwtest` measures the weight lanes against `lane_checker.v` (a stand-in for
-the array that returns one checksum beat per transfer); it needs a bitstream
-built with `lane_checker` in the block design.
+The old `bwtest` (weight-lane bandwidth against `lane_checker.v`) was removed
+with the RESULTS flag; it is in git history before the STREAM rework.
 
 ## Using `/dev/mydma`
 
@@ -135,20 +135,12 @@ ioctl(fd, MYDMA_XFER_CMD, &a);   /* arms S2MM, runs MM2S, waits for both */
 The buffers belong to the DMA while the `ioctl` runs. They are uncached on
 this board: fine to fill and check, slow for heavy CPU processing.
 
-**`read()` / `write()` (copies through the driver).**
-
-- `write(fd, buf, n)` sends `n` bytes on MM2S and blocks until they have left.
-- `read(fd, buf, n)` arms S2MM for up to `n` bytes, blocks until a packet
-  (TLAST) or `n` bytes arrive, and returns the bytes received.
-
-Both paths fail with `ETIMEDOUT` after 3 s, and move at most `max_xfer` bytes
-per call (module parameter, default 16383).
+`XFER` and `STREAM` fail with `ETIMEDOUT` after 3 s, and move at most
+`max_xfer` bytes per activation transfer (module parameter, default 16383;
+load with `max_xfer=1048576` for real layers).
 
 ## Known issues
 
 - **S2MM must be armed before MM2S starts.** If stream data reaches an unarmed
   S2MM, the received data is silently corrupted while the full length is
-  reported. `MYDMA_XFER_CMD` guarantees the order. With `read()`/`write()`, a
-  loopback needs `read()` running on another thread before `write()` starts,
-  and user space can't know when that has happened, so `app/dmatest_rw.cpp`
-  can lose this race.
+  reported. `MYDMA_XFER_CMD` and `MYDMA_STREAM_CMD` guarantee the order.

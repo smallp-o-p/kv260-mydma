@@ -1,5 +1,5 @@
 # Builds everything that goes onto the board, on every push:
-#   mydma.ko, the memory_thing and multi_hp app folders, and the dmatest / dmatest_rw / bwtest binaries.
+#   mydma.ko, the memory_thing and multi_hp app folders, and the dmatest / lineartest binaries.
 # Download them from the run's "kv260-board-files" artifact.
 name: build
 
@@ -47,7 +47,7 @@ jobs:
       - name: Collect board files
         run: |
           mkdir -p out/board
-          cp driver/mydma.ko app/dmatest app/bwtest app/lineartest out/board/
+          cp driver/mydma.ko app/dmatest app/lineartest out/board/
           cp -r out/memory_thing out/multi_hp out/board/
 
       - uses: actions/upload-artifact@v4
