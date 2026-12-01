@@ -16,8 +16,6 @@ Usage:
     out = model.generate(**tok("Hello", return_tensors="pt"), max_new_tokens=20, do_sample=False)
 """
 from __future__ import annotations
-import time
-import threading
 from typing import Tuple, Final
 import struct
 import array
@@ -196,7 +194,8 @@ class MYDMA_stream_args(ctypes.Structure):
   _fields_ = [
     ("mask", ctypes.c_uint32),
     ("bytes", ctypes.c_uint32 * MYDMA_NUM_WEIGHT_LANES),
-    ("flags", ctypes.c_uint32),
+    ("act_bytes", ctypes.c_uint32),
+    ("rx_bytes", ctypes.c_uint32),
     ("elapsed_ns", ctypes.c_uint64),
     ("done_ns", ctypes.c_uint64 * MYDMA_NUM_WEIGHT_LANES),
   ]
@@ -217,7 +216,6 @@ class BoardBackend:
 
     quantize_on_ps = True
     def __init__(self, dev : str ="/dev/mydma", T: int = 16, ports : int = 4):
-        # TODO: mmap the reserved weight region, the act-in buffer and the out buffer.
         self.T, self.ports = T, ports
         self.fd = os.open(dev, os.O_RDWR)
 
@@ -236,6 +234,7 @@ class BoardBackend:
           mm = mmap.mmap(fileno=self.fd, length=self.info.w_buf_bytes[i], offset=mydma_weight_offset(i))
           self.weight_lanes.append((i, mm))
         self.w = []
+        self.stream_cmd = IOWR(type=ord('('), nr=MYDMA_STREAM_CMD_NUM, size=MYDMA_stream_args)
 
     def upload(self, codes, scale_inv):
         streams = g.pack_weight_streams(codes, scale_inv, self.T, self.ports)
@@ -245,9 +244,8 @@ class BoardBackend:
             raise ValueError("bad")
 
         self.w.append(((N, K), len(streams[0]), streams))
-        
+
         return len(self.w) - 1
-        
 
     def _make_resident(self, handle):
             if getattr(self, "resident", None) != handle:
@@ -272,33 +270,17 @@ class BoardBackend:
 
         for m in range(M):
           buf = np.zeros(K + 16 * G, dtype=np.uint8)
+          stream_cmd_args.act_bytes = len(buf)
+          stream_cmd_args.rx_bytes = 4 * N
 
           buf[:K] = a_codes[m]
           buf[K:].view(np.float32).reshape(G, 4)[:, 0] = a_scale[m]
           self.tx[0:len(buf)] = buf.tobytes()
 
-          xfer_req = MYDMA_xfer_args(tx_bytes=len(buf), rx_bytes = 4 * N)
-          err = []
+          fcntl.ioctl(self.fd, self.stream_cmd, stream_cmd_args)
 
-          def activation():
-            cmd = IOWR(type=ord('('), nr=MYDMA_XFER_CMD_NUM, size=MYDMA_xfer_args)
-            try:
-              fcntl.ioctl(self.fd, cmd, xfer_req)
-            except OSError as e:
-              err.append(e)
-
-          t = threading.Thread(target=activation)
-          t.start()
-          time.sleep(0.005)
-          stream_cmd = IOWR(type=ord('('), nr=MYDMA_STREAM_CMD_NUM, size=MYDMA_stream_args)
-
-          fcntl.ioctl(self.fd, stream_cmd, stream_cmd_args)
-          t.join()
-
-          if err:
-            raise err[0]
-          if xfer_req.rx_bytes != 4 * N:
-            raise RuntimeError(f"Got less bytes than expected: got: {xfer_req.rx_bytes} expect: {4 * N}\n")
+          if stream_cmd_args.rx_bytes != 4 * N:
+            raise RuntimeError(f"Got less bytes than expected: got: {stream_cmd_args.rx_bytes} expect: {4 * N}\n")
 
           out[m] = np.frombuffer(self.rx, np.float32, N)
 
