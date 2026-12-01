@@ -28,6 +28,7 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/Makefile`, `driver/build.sh` | Kbuild file; script that fetches the matching kernel source and builds `mydma.ko` |
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
 | `app/lineartest.cpp` | One LINEAR call through the controller, every output checked |
+| `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
 | `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
@@ -103,7 +104,7 @@ sudo ./lineartest           # one LINEAR call, N = K = 1024 (see the source for 
 ### Python packages for Qwen3 on the board
 
 The board has no internet, so the `wheels` workflow downloads every wheel
-`app/accel_qwen.py` needs (torch, transformers, numpy, ...; pinned in
+`app/qwen/` needs (torch, transformers, numpy, ...; pinned in
 `app/requirements-board.txt` for CPython 3.9 / aarch64) into the
 `kv260-board-wheels` artifact. It runs when the requirements change, or by
 hand from the Actions tab.
@@ -114,6 +115,23 @@ scp -r kv260-board-wheels petalinux@<board-ip>:/var/lib/docker/work/
 sh /var/lib/docker/work/kv260-board-wheels/install_wheels.sh
 export PYTHONUSERBASE=/var/lib/docker/work/pyuser/.local
 ```
+
+### Running Qwen3
+
+The `kv260-board-files` artifact carries the scripts in `qwen/`. Load the
+driver with room for the whole model (~150 MB per lane, which needs
+`cma=1024M` on the kernel command line):
+
+```bash
+sudo insmod ~/mydma.ko max_xfer=1048576 wbuf_mb=192
+export PYTHONUSERBASE=/var/lib/docker/work/pyuser/.local HF_HUB_OFFLINE=1
+sudo -E python3 qwen/run_qwen.py --selftest       # two random matrices vs the golden model
+sudo -E python3 qwen/run_qwen.py --model /var/lib/docker/work/models/qwen3-fp8 \
+    --prompt "The capital of France is" -n 16
+```
+
+It prints the text as it is generated, then prefill time, decode s/token,
+and how much of the run was spent inside STREAM versus on the CPU.
 
 ## The DMA side
 
