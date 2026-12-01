@@ -1,0 +1,50 @@
+# Downloads the Python wheels the KV260 needs to run Qwen3 (accel_qwen.py) and
+# uploads them as the "kv260-board-wheels" artifact: wheels/, the pinned
+# requirements file and install_wheels.sh. The board has no internet, so copy
+# the unpacked artifact over and run `sh install_wheels.sh` there.
+#
+# Runs when the requirements or this workflow change, or by hand
+# (Actions > wheels > Run workflow). Artifacts expire after 90 days; re-run
+# it by hand to get a fresh one.
+name: wheels
+
+on:
+  push:
+    paths:
+      - app/requirements-board.txt
+      - app/install_wheels.sh
+      - .github/workflows/wheels.yml
+  workflow_dispatch:
+
+jobs:
+  wheels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Target: PetaLinux 2022.2 on the board = CPython 3.9, aarch64, glibc 2.34.
+      # --no-deps: every dependency is pinned in the requirements file, which also
+      # stops pip from pulling torch's CUDA packages.
+      - name: Download wheels
+        run: |
+          mkdir -p out/kv260-board-wheels/wheels
+          pip download --no-deps --only-binary=:all: \
+            --implementation cp --python-version 3.9 \
+            --abi cp39 --abi abi3 --abi none \
+            --platform manylinux_2_28_aarch64 --platform manylinux_2_27_aarch64 \
+            --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
+            --platform any \
+            -r app/requirements-board.txt -d out/kv260-board-wheels/wheels
+          cp app/requirements-board.txt app/install_wheels.sh out/kv260-board-wheels/
+          ls -l out/kv260-board-wheels/wheels
+          du -sh out/kv260-board-wheels
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kv260-board-wheels
+          path: out/kv260-board-wheels/
+          compression-level: 0   # wheels are already zip files
