@@ -62,6 +62,7 @@ typedef struct {
   __u32 mask;                          /* in:  which engines (bit i = w<i>) */
   __u32 bytes[MYDMA_W_NUM_CHANNELS];   /* in:  bytes per engine; keep a multiple
                                           of 4 KiB */
+  __u32 offset[MYDMA_W_NUM_CHANNELS];  // in: Offsets in weight lane buffer
   __u32 act_bytes; // in: How many bytes to send to activation buffer
   __u32 rx_bytes;  // in: Size of rx buffer; out: bytes actually received
   __u64 elapsed_ns;                    /* out: first start to last completion */

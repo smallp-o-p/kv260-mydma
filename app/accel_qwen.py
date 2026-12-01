@@ -16,7 +16,7 @@ Usage:
     out = model.generate(**tok("Hello", return_tensors="pt"), max_new_tokens=20, do_sample=False)
 """
 from __future__ import annotations
-from typing import Tuple, Final
+from typing import Tuple, Final, List
 import struct
 import array
 
@@ -194,6 +194,7 @@ class MYDMA_stream_args(ctypes.Structure):
   _fields_ = [
     ("mask", ctypes.c_uint32),
     ("bytes", ctypes.c_uint32 * MYDMA_NUM_WEIGHT_LANES),
+    ("offset", ctypes.c_uint32 * MYDMA_NUM_WEIGHT_LANES),
     ("act_bytes", ctypes.c_uint32),
     ("rx_bytes", ctypes.c_uint32),
     ("elapsed_ns", ctypes.c_uint64),
@@ -233,17 +234,28 @@ class BoardBackend:
         for i in range(0, self.ports):
           mm = mmap.mmap(fileno=self.fd, length=self.info.w_buf_bytes[i], offset=mydma_weight_offset(i))
           self.weight_lanes.append((i, mm))
-        self.w = []
+
+        self.w : List[Tuple[Tuple[int, int], int, int]] = []
+
         self.stream_cmd = IOWR(type=ord('('), nr=MYDMA_STREAM_CMD_NUM, size=MYDMA_stream_args)
+        self.cursor = 0
 
     def upload(self, codes, scale_inv):
         streams = g.pack_weight_streams(codes, scale_inv, self.T, self.ports)
         N, K = codes.shape
 
-        if len(streams[0]) > len(self.weight_lanes[0][1]):
-            raise ValueError("bad")
+        l = len(streams[0])
+        offset = self.cursor
 
-        self.w.append(((N, K), len(streams[0]), streams))
+        if offset + l > self.info.w_buf_bytes[0]:
+          raise MemoryError("Cannot fit weights")
+
+        for(p, (_, mm)) in enumerate(self.weight_lanes):
+          mm[offset:offset + l] = streams[p]
+
+        self.cursor = (offset + l + 4095) & ~4095
+
+        self.w.append(((N, K), offset, l))
 
         return len(self.w) - 1
 
@@ -255,18 +267,17 @@ class BoardBackend:
                 self.resident = handle
 
     def run(self, handle, a_codes, a_scale):
-        self._make_resident(handle)
-
         stream_cmd_args = MYDMA_stream_args()
         stream_cmd_args.mask = 0xF
         stream_cmd_args.flags = 0
-        (N, K), l, _ = self.w[handle]
+        (N, K), offset, l, _ = self.w[handle]
         G = K // 128
         M = a_codes.shape[0]
         out = np.empty((M, N), dtype=np.float32)
 
         for p in range(self.ports):
-            stream_cmd_args.bytes[p] = l
+          stream_cmd_args.bytes[p] = l
+          stream_cmd_args.offset[p] = offset
 
         for m in range(M):
           buf = np.zeros(K + 16 * G, dtype=np.uint8)

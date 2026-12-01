@@ -471,6 +471,7 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
   struct mydma_chan *rx, *tx;
   ssize_t got;
   bool armed_tx = false, armed_rx = false;
+  u32 bytes;
 
   if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
     return -EFAULT;
@@ -486,8 +487,11 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
   for (i = 0; i < MYDMA_W_NUM_CHANNELS; i++) {
     if (!(args.mask & (1u << i)))
       continue;
-    if (args.bytes[i] % 16 != 0 || args.bytes[i] == 0 ||
-        args.bytes[i] > MYDMA_WEIGHT_BUF_SIZE) {
+    bytes = args.bytes[i];
+
+    if (bytes % 16 != 0 || bytes == 0 || bytes > MYDMA_WEIGHT_BUF_SIZE ||
+        args.offset[i] % 4096 != 0 ||
+        args.offset[i] > MYDMA_WEIGHT_BUF_SIZE - bytes) {
       return -EINVAL;
     }
   }
@@ -519,12 +523,13 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
     }
     locked_mask |= 1u << i;
 
-    dma_sync_single_for_device(c->dma_device, c->bus_addr, args.bytes[i],
-                               DMA_TO_DEVICE);
+    dma_sync_single_range_for_device(c->dma_device, c->bus_addr, args.offset[i],
+                                     args.bytes[i], DMA_TO_DEVICE);
 
     // transfer weight from DDR memory into device
-    desc = dmaengine_prep_slave_single(c->channel, c->bus_addr, args.bytes[i],
-                                       DMA_MEM_TO_DEV, DMA_PREP_INTERRUPT);
+    desc = dmaengine_prep_slave_single(c->channel, c->bus_addr + args.offset[i],
+                                       args.bytes[i], DMA_MEM_TO_DEV,
+                                       DMA_PREP_INTERRUPT);
 
     if (!desc) {
       ret = -EIO;
