@@ -29,9 +29,6 @@ bwtest: bwtest.cpp ../driver/mydma_uapi.h
 lineartest: lineartest.cpp ../driver/mydma_uapi.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off $< -o $@ $(LDFLAGS)
 
-dmatest_rw: dmatest_rw.cpp
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
-
 # For clangd: one entry per source, with the exact cross-compile command.
 compile_commands.json: Makefile
 	@printf '[\n' > $@

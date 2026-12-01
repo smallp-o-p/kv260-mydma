@@ -363,88 +363,6 @@ static ssize_t mydma_xfer_wait_for_completion(struct mydma_chan *c,
   return len - c->residue;
 }
 
-/* Never transfer more than the buffer holds, or than max_xfer allows. */
-static size_t mydma_clamp(size_t count) {
-  return min3(count, (size_t)MYDMA_BUF_SIZE, (size_t)max_xfer);
-}
-
-/*
- * write() on /dev/mydma lands here. Arguments come straight from the
- * system call; `ubuf` is a USER-space pointer (marked __user), which the
- * kernel must never dereference directly: the page may not be mapped, or
- * the address may be bogus. copy_from_user() does it safely.
- */
-static ssize_t mydma_write(struct file *f, const char __user *ubuf,
-                           size_t count, loff_t *ppos) {
-  /*
-   * misc devices set f->private_data to the struct miscdevice when the
-   * file is opened. Our miscdevice is embedded inside struct mydma, so
-   * container_of() steps back from the member to the whole struct.
-   */
-  struct mydma *md = container_of(f->private_data, struct mydma, misc);
-  struct mydma_chan *c = &md->act_tx;
-  ssize_t ret;
-
-  count = mydma_clamp(count);
-  if (!count)
-    return 0;
-
-  /* Returns non-zero if a signal arrived while waiting for the lock. */
-  if (mutex_lock_interruptible(&c->lock))
-    return -ERESTARTSYS;
-
-  /* THE COPY: user buffer -> DMA buffer. This is what mmap would remove. */
-  if (copy_from_user(c->buf, ubuf, count)) {
-    ret = -EFAULT; /* bad user pointer */
-    goto out;
-  }
-
-  ret = mydma_xfer_start(c, count, DMA_MEM_TO_DEV);
-  if (!ret) {
-    ret = mydma_xfer_wait_for_completion(c, count);
-  }
-
-out:
-  mutex_unlock(&c->lock);
-  return ret; /* bytes sent; a short count if clamped */
-}
-
-/* read() on /dev/mydma: arm S2MM, wait, copy whatever arrived to the user. */
-static ssize_t mydma_read(struct file *f, char __user *ubuf, size_t count,
-                          loff_t *ppos) {
-  struct mydma *md = container_of(f->private_data, struct mydma, misc);
-  struct mydma_chan *c = &md->act_rx;
-  ssize_t ret;
-
-  count = mydma_clamp(count);
-  if (!count) {
-    return 0;
-  }
-
-  if (mutex_lock_interruptible(&c->lock)) {
-    return -ERESTARTSYS;
-  }
-
-  /*
-   * Note the ORDER problem from the demo: S2MM is only armed inside this
-   * call (at issue_pending). If MM2S already started sending, the first
-   * beats reached an unarmed S2MM and the data is corrupted.
-   */
-
-  ret = mydma_xfer_start(c, count, DMA_DEV_TO_MEM);
-
-  if (!ret)
-    ret = mydma_xfer_wait_for_completion(c, count);
-
-  /* THE OTHER COPY: DMA buffer -> user buffer, only the bytes received.
-   */
-  if (ret > 0 && copy_to_user(ubuf, c->buf, ret))
-    ret = -EFAULT;
-
-  mutex_unlock(&c->lock);
-  return ret;
-}
-
 static long mydma_ioctl_xfer(struct mydma *md, unsigned int cmd,
                              unsigned long arg) {
   /*
@@ -532,49 +450,6 @@ static long mydma_ioctl_info(struct mydma *md, unsigned int cmd,
   return 0;
 }
 
-static long mydma_arm_results(struct mydma_chan *rx, unsigned int n_lanes) {
-  unsigned int i;
-  dma_cookie_t cookie;
-  struct dma_async_tx_descriptor *desc = NULL;
-  int ret = 0;
-
-  /* Recover from the reset quirk (above) before using this channel. */
-  if (atomic_xchg(&rx->irq_lost, 0) || !rx->chan) {
-    ret = mydma_rearm(rx);
-    if (ret)
-      return ret;
-  }
-
-  reinit_completion(&rx->done);
-
-  for (i = 0; i < n_lanes; i++) {
-    desc = dmaengine_prep_slave_single(
-        rx->chan, rx->buf_dma + (i * MYDMA_RESULT_BYTES), MYDMA_RESULT_BYTES,
-        DMA_DEV_TO_MEM, DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
-
-    if (!desc) {
-      ret = -EIO;
-      goto done;
-    }
-
-    if (i == n_lanes - 1) {
-      desc->callback_result = mydma_done;
-      desc->callback_param = rx;
-    }
-
-    cookie = dmaengine_submit(desc);
-    if (dma_submit_error(cookie)) {
-      ret = -EIO;
-      goto done;
-    }
-  }
-
-  dma_async_issue_pending(rx->chan);
-
-done:
-  return ret;
-}
-
 /*
  * Implements the Stream command.
  * If the RESULTS flag is set, this prepares an MM2S transfer from Memory to
@@ -593,22 +468,20 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
   int ret = 0, j;
   unsigned long left;
   u32 locked_mask = 0;
-  bool results = false;
-  unsigned int n_lanes;
-  struct mydma_chan *rx;
+  struct mydma_chan *rx, *tx;
+  ssize_t got;
+  bool armed_tx = false, armed_rx = false;
 
   if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
     return -EFAULT;
 
   args.mask &= MYDMA_W_MASK;
-  if (args.mask == 0 ||
-      (args.flags != 0 && args.flags != MYDMA_STREAM_RESULTS)) {
+  if (args.mask == 0) {
     return -EINVAL;
   }
 
-  n_lanes = hweight32(args.mask);
-  results = args.flags & MYDMA_STREAM_RESULTS;
   rx = &md->act_rx;
+  tx = &md->act_tx;
 
   for (i = 0; i < MYDMA_W_NUM_CHANNELS; i++) {
     if (!(args.mask & (1u << i)))
@@ -619,7 +492,17 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
     }
   }
 
-  if (results && mutex_lock_interruptible(&rx->lock)) {
+  if (args.rx_bytes == 0 || args.act_bytes == 0 ||
+      args.rx_bytes > MYDMA_BUF_SIZE || args.act_bytes > MYDMA_BUF_SIZE ||
+      args.rx_bytes > max_xfer || args.act_bytes > max_xfer)
+    return -EINVAL;
+
+  if (mutex_lock_interruptible(&rx->lock)) {
+    return -ERESTARTSYS;
+  }
+
+  if (mutex_lock_interruptible(&tx->lock)) {
+    mutex_unlock(&rx->lock);
     return -ERESTARTSYS;
   }
 
@@ -660,12 +543,19 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
     }
   }
 
-  if (results) {
-    // this transfers the activation (results) back to DDR
-    ret = mydma_arm_results(rx, n_lanes);
-    if (ret)
-      goto unlock_lanes;
-  }
+  // arm S2MM so we can get results
+  ret = mydma_xfer_start(rx, args.rx_bytes, DMA_DEV_TO_MEM);
+  if (ret)
+    goto unlock_lanes;
+
+  armed_rx = true;
+
+  // arm MM2S to transfer to activation buffer
+  ret = mydma_xfer_start(tx, args.act_bytes, DMA_MEM_TO_DEV);
+  if (ret)
+    goto unlock_lanes;
+
+  armed_tx = true;
 
   t0 = ktime_get_ns();
   // submit the actual transfer
@@ -697,16 +587,20 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
 
   args.elapsed_ns = ktime_get_ns() - t0;
 
-  if (results) {
-    left = wait_for_completion_timeout(&rx->done,
-                                       msecs_to_jiffies(XFER_TIMEOUT_MS));
+  got = mydma_xfer_wait_for_completion(tx, args.act_bytes);
 
-    if (!left) {
-      ret = -ETIMEDOUT;
-    } else if (rx->result != DMA_TRANS_NOERROR || rx->residue > 0) {
-      ret = -EIO;
-    }
+  if (got < 0) {
+    ret = got;
+    goto unlock_lanes;
   }
+
+  got = mydma_xfer_wait_for_completion(rx, args.rx_bytes);
+  if (got < 0) {
+    ret = got;
+    goto unlock_lanes;
+  }
+
+  args.rx_bytes = got;
 
 unlock_lanes:
   for (j = MYDMA_W_NUM_CHANNELS - 1; j >= 0; j--) {
@@ -717,12 +611,15 @@ unlock_lanes:
     mutex_unlock(&md->weight_channels[j].lock);
   }
 
-  if (results) {
-    if (ret) {
+  if (ret) {
+    if (armed_rx)
       mydma_abort(rx);
-    }
-    mutex_unlock(&rx->lock);
+    if (armed_tx)
+      mydma_abort(tx);
   }
+
+  mutex_unlock(&rx->lock);
+  mutex_unlock(&tx->lock);
 
   if (copy_to_user((void __user *)arg, &args, sizeof(mydma_stream_args))) {
     ret = -EFAULT;
@@ -783,20 +680,10 @@ static int mydma_mmap(struct file *fp, struct vm_area_struct *vma) {
                            p_channel->buf_dma, MYDMA_BUF_SIZE);
 }
 
-/*
- * The table that connects system calls on /dev/mydma to our functions.
- * Anything not listed gets a default: e.g. no .mmap means mmap() fails with
- * ENODEV, no .unlocked_ioctl means ioctl() fails with ENOTTY.
- *
- */
-static const struct file_operations mydma_fops = {
-    .owner = THIS_MODULE, /* keeps the module loaded while the file is open */
-    .read = mydma_read,
-    .write = mydma_write,
-    .llseek =
-        noop_llseek, /* lseek() succeeds but does nothing: no file position */
-    .unlocked_ioctl = mydma_ioctl,
-    .mmap = mydma_mmap};
+static const struct file_operations mydma_fops = {.owner = THIS_MODULE,
+                                                  .llseek = noop_llseek,
+                                                  .unlocked_ioctl = mydma_ioctl,
+                                                  .mmap = mydma_mmap};
 
 static int mydma_chan_init_weight(struct device *dev,
                                   struct mydma_weight_channel *c,
@@ -917,6 +804,7 @@ static int mydma_setup_clock(struct device *dev) {
 
   return 0;
 }
+
 /*
  * probe: called when the kernel matches our driver to the device tree node.
  * Everything the device needs is set up here; returning an error leaves the
@@ -960,13 +848,6 @@ static int mydma_probe(struct platform_device *pdev) {
   if (ret)
     goto err_tx;
 
-  /*
-   * A misc device is a character device with major number 10 and a
-   * dynamically chosen minor. misc_register() creates /dev/mydma
-   * (via udev) and routes its system calls to mydma_fops.
-   * After this call, user space can open the device: everything it
-   * needs must already be set up, which is why it comes last.
-   */
   md->misc.minor = MISC_DYNAMIC_MINOR;
   md->misc.name = DRV_NAME;
   md->misc.fops = &mydma_fops;

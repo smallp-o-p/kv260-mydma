@@ -26,14 +26,10 @@
 #define MYDMA_TX_OFFSET  0
 #define MYDMA_RX_OFFSET  MYDMA_BUF_SIZE
 
-/*
- * Argument of MYDMA_XFER_CMD. Two __u32s: same 8-byte layout for 32- and
- * 64-bit programs, no padding.
- */
 typedef struct {
-	__u32 tx_bytes;   /* in:  bytes to send from the tx buffer on MM2S */
-	__u32 rx_bytes;   /* in:  room in the rx buffer for S2MM;
-			   * out: bytes actually received */
+  __u32 tx_bytes; /* in:  bytes to send from the tx buffer on MM2S */
+  __u32 rx_bytes; // in:  room in the rx buffer for S2MM; out: bytes
+                  // actually received
 } mydma_xfer_args;
 
 /*
@@ -45,21 +41,11 @@ typedef struct {
 #define MYDMA_CMD_NUM    0x29
 #define MYDMA_XFER_CMD   _IOWR('(', MYDMA_CMD_NUM, mydma_xfer_args)
 
-/*
- * ---- Weight engines (one MM2S-only AXI DMA per HP port) --------------------
- *
- *   w0 = mmap(NULL, info.w_buf_bytes[0], PROT_READ | PROT_WRITE, MAP_SHARED,
- *             fd, MYDMA_W_OFFSET(0));
- *
- * The offsets leave MYDMA_W_MAX_MB of room per buffer, so the buffers can
- * grow later without changing this interface.
- */
-
+/* DMA Weight channels */
 #define MYDMA_W_NUM_CHANNELS 4u
 #define MYDMA_W_MAX_MB 512u
 #define MYDMA_W_OFFSET(i) (((__u64)(i) + 1) << 30)
 
-/* Argument of MYDMA_INFO_CMD (out only). */
 typedef struct {
   __u32 w_mask;                            /* bit i set = engine w<i> exists */
   __u32 w_buf_bytes[MYDMA_W_NUM_CHANNELS]; /* size of each engine's buffer(s) */
@@ -70,7 +56,6 @@ typedef struct {
  * buffer on every engine in mask, all at once, and wait for all of them.
  * On a loopback lane, bytes[i] must also come back into its rx buffer.
  *
- * MYDMA_STREAM_RESULTS: also arm the activation engine's S2MM for one
  * MYDMA_RESULT_BYTES result per lane in mask (hw/lane_checker.v writes one
  * per finished transfer). They land at the start of the rx buffer
  * (MYDMA_RX_OFFSET), in the order the lanes finished.
@@ -80,15 +65,14 @@ typedef struct {
   __u32 mask;                          /* in:  which engines (bit i = w<i>) */
   __u32 bytes[MYDMA_W_NUM_CHANNELS];   /* in:  bytes per engine; keep a multiple
                                           of 4 KiB */
-  __u32 flags;                         /* in:  0 or MYDMA_STREAM_RESULTS */
+  __u32 act_bytes; // in: How many bytes to send to activation buffer
+  __u32 rx_bytes;  // in: Size of rx buffer; out: bytes actually received
   __u64 elapsed_ns;                    /* out: first start to last completion */
   __u64 done_ns[MYDMA_W_NUM_CHANNELS]; /* out: first start to lane i's
                                           completion */
 } mydma_stream_args;
 
 #define MYDMA_W_MASK 0xFu
-#define MYDMA_STREAM_RESULTS 0x1u
-#define MYDMA_RESULT_BYTES 16u
 
 #define MYDMA_INFO_CMD _IOR('(', 0x2a, mydma_info_args)
 #define MYDMA_STREAM_CMD _IOWR('(', 0x2b, mydma_stream_args)
