@@ -262,8 +262,7 @@ class BoardBackend:
     def run(self, handle, a_codes, a_scale):
         stream_cmd_args = MYDMA_stream_args()
         stream_cmd_args.mask = 0xF
-        stream_cmd_args.flags = 0
-        (N, K), offset, l, _ = self.w[handle]
+        (N, K), offset, l = self.w[handle]
         G = K // 128
         M = a_codes.shape[0]
         out = np.empty((M, N), dtype=np.float32)

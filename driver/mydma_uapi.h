@@ -56,7 +56,6 @@ typedef struct {
  * for up to rx_bytes into the rx buffer, sends act_bytes from the start of
  * the tx buffer, sends bytes[i] from the start of w<i>'s buffer on every
  * engine in mask, all at once, and waits for all of it.
- * 72 bytes: the compiler adds 4 bytes of padding before elapsed_ns.
  */
 typedef struct {
   __u32 mask;                          /* in:  which engines (bit i = w<i>) */
