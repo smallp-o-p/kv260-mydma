@@ -52,14 +52,11 @@ typedef struct {
 } mydma_info_args;
 
 /*
- * Argument of MYDMA_STREAM_CMD: send bytes[i] from the start of w<i>'s
- * buffer on every engine in mask, all at once, and wait for all of them.
- * On a loopback lane, bytes[i] must also come back into its rx buffer.
- *
- * MYDMA_RESULT_BYTES result per lane in mask (hw/lane_checker.v writes one
- * per finished transfer). They land at the start of the rx buffer
- * (MYDMA_RX_OFFSET), in the order the lanes finished.
- * 64 bytes, no implicit padding.
+ * Argument of MYDMA_STREAM_CMD: one whole call. Arms the activation S2MM
+ * for up to rx_bytes into the rx buffer, sends act_bytes from the start of
+ * the tx buffer, sends bytes[i] from the start of w<i>'s buffer on every
+ * engine in mask, all at once, and waits for all of it.
+ * 72 bytes: the compiler adds 4 bytes of padding before elapsed_ns.
  */
 typedef struct {
   __u32 mask;                          /* in:  which engines (bit i = w<i>) */

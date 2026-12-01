@@ -5,8 +5,6 @@
 # so a dynamically linked binary would refuse to start there.
 #
 #   dmatest     - mmap + ioctl loopback test (needs the ioctl-capable driver)
-#   dmatest_rw  - the older read()/write() test (has a start-up race; see source)
-#   bwtest      - weight-lane bandwidth + lane_checker result check (multi_hp)
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
 
 # Plain `=`: make predefines CXX as g++, so `?=` would silently build for x86.
@@ -16,14 +14,11 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 CPPFLAGS += -I../driver      # mydma_uapi.h, shared with the driver
 LDFLAGS  ?= -static -pthread
 
-PROGS = dmatest dmatest_rw bwtest lineartest
+PROGS = dmatest lineartest
 
 all: $(PROGS)
 
 dmatest: dmatest.cpp ../driver/mydma_uapi.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
-
-bwtest: bwtest.cpp ../driver/mydma_uapi.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 lineartest: lineartest.cpp ../driver/mydma_uapi.h

@@ -9,9 +9,9 @@
 // returns y[n] as fp32 (level 2 on chip), bit-exact with fp8_golden.
 //
 // Random FP8 data and scales; weights packed like fp8_golden.pack_weight_streams.
-// The call needs two DMA commands at once: MYDMA_XFER_CMD (activations in,
-// results out) blocks until the results arrive, and they only arrive while
-// MYDMA_STREAM_CMD feeds the weights. So XFER runs on a second thread.
+// One MYDMA_STREAM_CMD does the whole call: the driver arms S2MM for the
+// results, sends the activations, streams the four weight lanes, and waits for
+// all of it.
 //
 // Build:  make -C app lineartest
 // Run:    sudo insmod mydma.ko max_xfer=1048576
@@ -28,14 +28,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "mydma_uapi.h"
@@ -220,28 +218,16 @@ int main(int argc, char **argv) {
         std::memcpy(txm, tx.data(), tx.size());
         std::memset(rxm, 0, res_bytes);               // a stale buffer can't pass
 
-        mydma_xfer_args xa{};
-        xa.tx_bytes = uint32_t(tx.size());
-        xa.rx_bytes = res_bytes;
-        int xfer_ret = 0, xfer_errno = 0;
-        std::thread act([&] {
-            xfer_ret = ::ioctl(fd, MYDMA_XFER_CMD, &xa);
-            xfer_errno = errno;
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));   // let XFER arm S2MM first
-
         mydma_stream_args st{};
         st.mask = 0xF;
         for (unsigned p = 0; p < P; ++p) st.bytes[p] = lane_bytes;
+        st.act_bytes = uint32_t(tx.size());
+        st.rx_bytes = res_bytes;
         const int stream_ret = ::ioctl(fd, MYDMA_STREAM_CMD, &st);
-        const int stream_errno = errno;
-        act.join();
-
-        if (stream_ret < 0) { errno = stream_errno; std::perror("MYDMA_STREAM_CMD (dmesg?)"); }
-        if (xfer_ret < 0)   { errno = xfer_errno;   std::perror("MYDMA_XFER_CMD (max_xfer? dmesg?)"); }
+        if (stream_ret < 0) std::perror("MYDMA_STREAM_CMD (max_xfer? dmesg?)");
 
         size_t bad = 0;
-        const size_t got = xfer_ret < 0 ? 0 : xa.rx_bytes / 4;
+        const size_t got = stream_ret < 0 ? 0 : st.rx_bytes / 4;
         for (size_t i = 0; i < N; ++i) {
             if (i < got && std::memcmp(&rxm[4 * i], &expect[4 * i], 4) == 0) continue;
             if (bad < 5) {
@@ -253,7 +239,7 @@ int main(int argc, char **argv) {
             }
             ++bad;
         }
-        const bool ok = stream_ret == 0 && xfer_ret == 0 && got == N && bad == 0;
+        const bool ok = stream_ret == 0 && got == N && bad == 0;
         if (!ok) ++failed_calls;
         std::printf("call %u: %zu of %u outputs received, %zu wrong, weights streamed in %.1f us -> %s\n",
                     call, got, N, bad, st.elapsed_ns / 1e3, ok ? "OK" : "FAIL");
