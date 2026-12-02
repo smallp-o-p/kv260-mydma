@@ -1,5 +1,5 @@
 # Builds everything that goes onto the board, on every push:
-#   mydma.ko, the memory_thing and multi_hp app folders, the dmatest / lineartest / memtest binaries,
+#   mydma.ko, the memory_thing and multi_hp app folders, the lineartest / memtest binaries,
 #   and qwen/ (the Python scripts that run Qwen3 on the board).
 # Download them from the run's "kv260-board-files" artifact.
 name: build

@@ -4,7 +4,6 @@
 # Static linking: Ubuntu's glibc is newer than the board's (PetaLinux 2022.2),
 # so a dynamically linked binary would refuse to start there.
 #
-#   dmatest     - mmap + ioctl loopback test (needs the ioctl-capable driver)
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
 #   memtest     - bandwidth test through hw/demos/memory/lane_checker.v, data checked
 
