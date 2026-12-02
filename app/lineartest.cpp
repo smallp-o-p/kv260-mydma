@@ -190,6 +190,6 @@ int main() {
   }
 
   const bool ok = st.rx_bytes == RES_BYTES && bad == 0;
-  std::printf("%u of %u outputs wrong");
+  std::printf("%u of %u outputs wrong", bad, N);
   return ok ? 0 : 1;
 }
