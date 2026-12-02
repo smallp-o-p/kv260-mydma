@@ -14,9 +14,6 @@ Usage (see run_qwen.py):
 from __future__ import annotations
 
 import glob
-import hashlib
-import inspect
-import json
 import os
 import time
 
@@ -57,73 +54,9 @@ class BoardBackend:
         self.weights_ns = 0
         self.quant_s = 0.0               # run_t(): quantizing + writing tx
         self.copy_s = 0.0                # run_t(): reading results out of rx
-        self._replay = None              # handle table from a weight cache, see load_image()
-
-    # Weight cache: the packed lane buffers, exactly as upload() leaves them, so a
-    # later load skips quantizing and packing. lanes.bin = lane 0..3, each `cursor`
-    # bytes; manifest.json = key + handle table (written last, so a half-written
-    # cache is never used).
-
-    def cache_key(self):
-        return {"T": self.T, "lanes": mydma.NUM_LANES, "align": ALIGN}
-
-    def load_image(self, d, key) -> bool:
-        try:
-            with open(os.path.join(d, "manifest.json")) as f:
-                m = json.load(f)
-        except (OSError, ValueError):
-            return False
-        if m.get("key") != key:
-            return False
-        cur = m["cursor"]
-        if cur > self.dma.lane_bytes:
-            print(f"weight cache needs {cur >> 20} MB per lane, driver has {self.dma.lane_bytes >> 20}")
-            return False
-        path = os.path.join(d, "lanes.bin")
-        if not os.path.exists(path) or os.path.getsize(path) != cur * len(self.dma.lanes):
-            return False
-        chunk = 8 << 20
-        with open(path, "rb", buffering=0) as f:
-            for lane in self.dma.lanes:
-                mv = memoryview(lane)
-                for i in range(0, cur, chunk):
-                    want = min(chunk, cur - i)
-                    if f.readinto(mv[i:i + want]) != want:
-                        return False
-                mv.release()
-        self._replay = [tuple(e) for e in m["w"]]
-        self.cursor = cur
-        return True
-
-    def end_replay(self):
-        if self._replay is not None and len(self.w) != len(self._replay):
-            raise RuntimeError(f"weight cache has {len(self._replay)} matrices, model used {len(self.w)}")
-        self._replay = None
-
-    def save_image(self, d, key):
-        os.makedirs(d, exist_ok=True)
-        tmp = os.path.join(d, "lanes.bin.tmp")
-        with open(tmp, "wb") as f:
-            for lane in self.dma.lanes:
-                mv = memoryview(lane)
-                f.write(mv[:self.cursor])
-                mv.release()
-        man = os.path.join(d, "manifest.json")
-        if os.path.exists(man):
-            os.remove(man)
-        os.replace(tmp, os.path.join(d, "lanes.bin"))
-        with open(man + ".tmp", "w") as f:
-            json.dump({"key": key, "cursor": self.cursor, "w": [list(map(int, e)) for e in self.w]}, f)
-        os.replace(man + ".tmp", man)
 
     def upload(self, codes: np.ndarray, scale_inv: np.ndarray) -> int:
         N, K = codes.shape
-        if self._replay is not None:                 # lane buffers came from load_image()
-            e = self._replay[len(self.w)]
-            if (N, K) != e[:2]:
-                raise RuntimeError(f"weight cache out of step: expected {e[:2]}, got {(N, K)}")
-            self.w.append(e)
-            return len(self.w) - 1
         streams = g.pack_weight_streams(codes, scale_inv, self.T, mydma.NUM_LANES)
         n = len(streams[0])
         off = self.cursor
@@ -281,12 +214,8 @@ class FusedAccelLinear:
 
     def __init__(self, backend, parts):
         self.backend = backend
-        if any(s is None for _, s in parts):         # shapes only (weight cache replay)
-            codes = _shape_only(sum(c.shape[0] for c, _ in parts), parts[0][0].shape[1])
-            scales = None
-        else:
-            codes = np.concatenate([c for c, _ in parts], 0)
-            scales = np.concatenate([s for _, s in parts], 0)
+        codes = np.concatenate([c for c, _ in parts], 0)
+        scales = np.concatenate([s for _, s in parts], 0)
         self.handle = backend.upload(codes, scales)
         self.in_features = codes.shape[1]
         self.bounds = np.cumsum([0] + [c.shape[0] for c, _ in parts])
@@ -316,77 +245,21 @@ class FusedSlice(nn.Module):
 # --------------------------------------------------------------------------- #
 
 
-def _shape_only(N, K):
-    """A zero-byte stand-in for a weight matrix: enough for upload() in replay mode."""
-    return np.broadcast_to(np.uint8(0), (N, K))
+def _read_checkpoint(path):
+    from safetensors import safe_open
+    sd = {}
+    for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+        with safe_open(f, framework="pt") as fh:
+            for k in fh.keys():
+                sd[k] = fh.get_tensor(k)
+    return sd
 
 
-class _Checkpoint:
-    """The model's safetensors files, read one tensor at a time."""
-
-    def __init__(self, path):
-        from safetensors import safe_open
-        self.files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
-        self.fh = [safe_open(f, framework="pt") for f in self.files]
-        self.where = {k: fh for fh in self.fh for k in fh.keys()}
-
-    def keys(self):
-        return list(self.where)
-
-    def get(self, k):
-        return self.where[k].get_tensor(k)
-
-    def shape(self, k):
-        return tuple(self.where[k].get_slice(k).get_shape())
-
-    def fingerprint(self):
-        return [[os.path.basename(f), os.path.getsize(f), int(os.path.getmtime(f))] for f in self.files]
-
-
-def _fp8(ck, prefix, shape_only=False):
-    if shape_only:
-        return _shape_only(*ck.shape(prefix + ".weight")), None
-    w = ck.get(prefix + ".weight")
-    s = ck.get(prefix + ".weight_scale_inv")
+def _fp8(sd, prefix):
+    w = sd.pop(prefix + ".weight")
+    s = sd.pop(prefix + ".weight_scale_inv")
     assert w.dtype == torch.float8_e4m3fn, (prefix, w.dtype)
     return w.view(torch.uint8).numpy(), s.float().numpy()
-
-
-def _src_hash(*fns):
-    return hashlib.sha256("".join(inspect.getsource(f) for f in fns).encode()).hexdigest()[:16]
-
-
-CACHE_VERSION = 1
-
-
-def _lm_head_fp8(head, cache, key):
-    """_quantize_lm_head(head), stored in `cache` the first time (about 155 MB)."""
-    if cache:
-        cpath, kpath = os.path.join(cache, "lm_head_codes.npy"), os.path.join(cache, "lm_head_key.json")
-        try:
-            with open(kpath) as f:
-                if json.load(f) == key:
-                    codes = np.load(cpath)
-                    scales = np.load(os.path.join(cache, "lm_head_scales.npy"))
-                    if codes.shape == tuple(head.shape):
-                        return codes, scales
-        except (OSError, ValueError):
-            pass
-    t = time.perf_counter()
-    codes, scales = _quantize_lm_head(head)
-    print(f"quantized lm_head in {time.perf_counter() - t:.1f} s")
-    if cache:
-        try:
-            os.makedirs(cache, exist_ok=True)
-            if os.path.exists(kpath):
-                os.remove(kpath)
-            np.save(cpath, codes)
-            np.save(os.path.join(cache, "lm_head_scales.npy"), scales)
-            with open(kpath, "w") as f:
-                json.dump(key, f)
-        except OSError as e:
-            print(f"could not cache lm_head in {cache}: {e}")
-    return codes, scales
 
 
 def _quantize_lm_head(head):
@@ -402,14 +275,10 @@ def _quantize_lm_head(head):
     return codes, s
 
 
-def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=torch.bfloat16, cache=None):
+def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=torch.bfloat16):
     """Builds Qwen3 from config (no transformers FP8 quantizer involved), loads the
     BF16 tensors normally and routes every FP8 Linear to the backend.
-    lm_head_fp8=False keeps lm_head on the CPU in BF16.
-    cache: a directory for the quantized lm_head and, on the board, the packed
-    lane buffers. The first load fills it; later loads skip quantizing and packing.
-    The cache is rebuilt by itself when the checkpoint, the tile size or the
-    quantizer/packer code changes. None: no cache."""
+    lm_head_fp8=False keeps lm_head on the CPU in BF16."""
     from transformers import AutoConfig, AutoModelForCausalLM
     backend = make_backend(backend)
     cfg = AutoConfig.from_pretrained(path)
@@ -420,28 +289,13 @@ def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=tor
         del cfg.quantization_config
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
-    ck = _Checkpoint(path)
+    sd = _read_checkpoint(path)
 
-    head_key = {"v": CACHE_VERSION, "ckpt": ck.fingerprint(),
-                "quant": _src_hash(_quantize_lm_head, g.quantize_weight_blockwise, g.e4m3_encode)}
-    board = isinstance(backend, BoardBackend)
-    img_key, replay = None, False
-    if board and cache:
-        img_key = dict(head_key, fuse=fuse, lm_head_fp8=lm_head_fp8, board=backend.cache_key(),
-                       pack=_src_hash(g.pack_weight_streams, BoardBackend.upload, FusedAccelLinear.__init__))
-        t = time.perf_counter()
-        replay = backend.load_image(cache, img_key)
-        if replay:
-            print(f"weights from cache {cache} in {time.perf_counter() - t:.1f} s")
-
-    fp8_keys = set()
     for i, layer in enumerate(model.model.layers):
         at, ml = layer.self_attn, layer.mlp
         p = f"model.layers.{i}"
-        names = {n: f"{p}.self_attn.{n}" for n in ATTN}
-        names.update({n: f"{p}.mlp.{n}" for n in MLP})
-        fp8_keys.update(k + sfx for k in names.values() for sfx in (".weight", ".weight_scale_inv"))
-        w = {n: _fp8(ck, k, replay) for n, k in names.items()}
+        w = {n: _fp8(sd, f"{p}.self_attn.{n}") for n in ATTN}
+        w.update({n: _fp8(sd, f"{p}.mlp.{n}") for n in MLP})
         if fuse:
             qkv = FusedAccelLinear(backend, [w["q_proj"], w["k_proj"], w["v_proj"]])
             at.q_proj, at.k_proj, at.v_proj = (FusedSlice(qkv, j) for j in range(3))
@@ -454,26 +308,15 @@ def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=tor
             ml.up_proj = AccelLinear(backend, *w["up_proj"])
         at.o_proj = AccelLinear(backend, *w["o_proj"])
         ml.down_proj = AccelLinear(backend, *w["down_proj"])
-    sd = {k: ck.get(k) for k in ck.keys() if k not in fp8_keys}
 
     emb_key = "model.embed_tokens.weight"
     head = sd.pop("lm_head.weight", None)
     if head is None:
         head = sd[emb_key]               # tied in Qwen3-0.6B
     if lm_head_fp8:
-        hc = (_shape_only(*head.shape), None) if replay else _lm_head_fp8(head, cache, head_key)
-        model.lm_head = AccelLinear(backend, *hc)
+        model.lm_head = AccelLinear(backend, *_quantize_lm_head(head))
     else:
         sd["lm_head.weight"] = head
-    if replay:
-        backend.end_replay()
-    elif img_key is not None:
-        t = time.perf_counter()
-        try:
-            backend.save_image(cache, img_key)
-            print(f"weights cached in {cache} in {time.perf_counter() - t:.1f} s")
-        except OSError as e:
-            print(f"could not cache the weights in {cache}: {e}")
     model.load_state_dict(sd, strict=False, assign=True)
     model.to(dtype)                      # assign=True kept the checkpoint's BF16; honour dtype
 
