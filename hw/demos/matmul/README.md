@@ -22,8 +22,8 @@ and you get a real matmul out of one call.
 | `run_sim.sh` | Runs the testbench in Verilator (default) or Icarus |
 | `demo_in.hex`, `demo_out.hex` | The golden-model case the testbench starts with (from `app/matmul_demo.py --dump`) |
 | `build_bd.tcl` | Builds the whole Vivado design: PS + one AXI DMA + this block |
-| `../matmul_demo.dts` | Overlay: the DMA, and `mydma` bound to its `tx`/`rx` channels |
-| `../../app/matmul_demo.py` | Board demo: quantizes A and B, one `MYDMA_XFER_CMD`, prints and checks C |
+| `hw/matmul_demo.dts` | Overlay: the DMA, and `mydma` bound to its `tx`/`rx` channels |
+| `app/matmul_demo.py` | Board demo: quantizes A and B, one `MYDMA_XFER_CMD`, prints and checks C |
 
 ## The stream
 
@@ -68,7 +68,7 @@ CLEAR --> LOAD --(TLAST)--> WAIT --(t_done)--> ROW --> SEND x8 --+--> DRAIN --> 
 From the repo root, with Verilator 5 (or Icarus: add `iverilog`):
 
 ```bash
-bash hw/matmul_demo/run_sim.sh
+bash hw/demos/matmul/run_sim.sh
 #  K =   16  ok     demo (fp8_golden)
 #   C from the array (top-left corner; matmul_demo.py --dump prints the same):
 #      -11.4385   -1.6914  -20.1270   -2.4404  -13.4071    6.7383 ...
@@ -90,13 +90,13 @@ New RTL project for `xck26-sfvc784-2LV-c` (or the KV260 board), separate
 from `memory_thing`. In the Tcl console:
 
 ```tcl
-source <repo>/hw/matmul_demo/build_bd.tcl
+source <repo>/hw/demos/matmul/build_bd.tcl
 ```
 
 It adds `matmul_demo.v`, `systolic_tile.v` and `pe_mac.v`, builds and
 validates the block design, and makes the wrapper the top. Generate
 Bitstream, then copy `<proj>.runs/impl_1/matmul_demo_bd_wrapper.bit` to
-`hw/matmul_demo/matmul_demo.bit` (CI packages it from there once it is
+`hw/demos/matmul/matmul_demo.bit` (CI packages it from there once it is
 committed).
 
 Expect about 256 DSPs (of 1248), a few thousand LUTs and roughly 15K FFs,
@@ -107,7 +107,7 @@ clock is 250 MHz like the accelerator. If timing fails, set `pl_clk0` to 200 MHz
 ## Run on the board
 
 ```bash
-APP=matmul_demo bash hw/package.sh hw/matmul_demo/matmul_demo.bit
+APP=matmul_demo bash hw/package.sh hw/demos/matmul/matmul_demo.bit
 scp -r out/matmul_demo driver/mydma.ko app/matmul_demo.py app/qwen student@<board>:~/
 
 # on the board

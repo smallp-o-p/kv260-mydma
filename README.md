@@ -27,10 +27,10 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/mydma_uapi.h` | The `ioctl`/`mmap` interface, shared by the driver and user programs |
 | `driver/Makefile`, `driver/build.sh` | Kbuild file; script that fetches the matching kernel source and builds `mydma.ko` |
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
-| `app/lineartest.cpp` | One LINEAR call through the controller, every output checked |
+| `app/lineartest.cpp` | Driver demo: one LINEAR call through the controller with one `MYDMA_STREAM_CMD`, every output checked |
 | `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
-| `app/matmul_demo.py`, `hw/matmul_demo/` | Standalone demo of the systolic array: one 16 x 16 FP8 matmul per DMA call, with its own Vivado design, overlay and testbench ([README](hw/matmul_demo/README.md)) |
-| `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
+| `hw/demos/memory/lane_checker.v`, `app/memtest.cpp` | Memory demo: put `lane_checker` where the matmul goes; `memtest` streams all four lanes once, checks what arrived, prints the bandwidth |
+| `hw/demos/matmul/`, `app/matmul_demo.py` | Matmul demo: the systolic array alone, one 16 x 16 FP8 matmul per DMA call, with its own Vivado design, overlay and testbench ([README](hw/demos/matmul/README.md)) |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
 | `hw/memory_thing/memory_thing.srcs/sim_1/new/` | Test benches and vector generators |
@@ -63,7 +63,7 @@ On Ubuntu or WSL Ubuntu (the board itself needs no internet or tools):
 ```bash
 bash driver/build.sh                                    # -> driver/mydma.ko (first run clones ~1 GB into ~/kv260-kernel)
 APP=multi_hp bash hw/package.sh hw/memory_thing/multi_hp.bit   # -> out/multi_hp/{multi_hp.bit.bin, .dtbo, shell.json}
-make -C app                                             # -> app/dmatest, lineartest (static ARM64)
+make -C app                                             # -> app/lineartest, memtest (static ARM64)
 ```
 
 GitHub Actions runs these on every push (plus the `memory_thing` app from
@@ -99,7 +99,7 @@ sudo xmutil unloadapp
 sudo xmutil loadapp multi_hp
 sudo insmod ~/mydma.ko max_xfer=1048576
 dmesg | grep mydma          # "ready" plus one "w<i>=..." line per weight engine
-sudo ./lineartest           # one LINEAR call, N = K = 1024 (see the source for options)
+sudo ./lineartest           # one LINEAR call, N = K = 1024, every output checked
 ```
 
 ### Python packages for Qwen3 on the board

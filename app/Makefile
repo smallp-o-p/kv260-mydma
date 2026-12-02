@@ -4,8 +4,8 @@
 # Static linking: Ubuntu's glibc is newer than the board's (PetaLinux 2022.2),
 # so a dynamically linked binary would refuse to start there.
 #
-#   dmatest     - mmap + ioctl loopback test (needs the ioctl-capable driver)
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
+#   memtest     - bandwidth test through hw/demos/memory/lane_checker.v, data checked
 
 # Plain `=`: make predefines CXX as g++, so `?=` would silently build for x86.
 # Still overridable: make CXX=...
@@ -14,15 +14,15 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 CPPFLAGS += -I../driver      # mydma_uapi.h, shared with the driver
 LDFLAGS  ?= -static -pthread
 
-PROGS = dmatest lineartest
+PROGS = lineartest memtest
 
 all: $(PROGS)
 
-dmatest: dmatest.cpp ../driver/mydma_uapi.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
-
 lineartest: lineartest.cpp ../driver/mydma_uapi.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off $< -o $@ $(LDFLAGS)
+
+memtest: memtest.cpp ../driver/mydma_uapi.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 # For clangd: one entry per source, with the exact cross-compile command.
 compile_commands.json: Makefile

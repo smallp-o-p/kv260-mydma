@@ -29,7 +29,7 @@ Design: "Matmul controller sketch" doc.
 | `../../sim_1/new/tb_axi_controller.v` | Self-checking bench: buffer model, 4 lanes with random gaps, `tile_ref` with `t_c` delayed 30 clocks and the controller waiting on its `t_done` (`-DDONE_EARLY=2` = done two clocks early, must FAIL), random S2MM back-pressure, 2 calls back to back |
 | `../../sim_1/new/gen_vectors.py` | Test vectors from `fp8_golden.py` (real quantized data) |
 | `../../sim_1/new/tb_fp32.v`, `../../sim_1/new/gen_fp_vectors.py` | Checks the fp32 functions alone against numpy |
-| `app/lineartest.cpp` (repo root) | Board test: random FP8 W and x, packs the lanes, runs the call, checks every output. Can also dump its data for the bench |
+| `app/lineartest.cpp` (repo root) | Board test and driver demo: random FP8 W and x (1024x1024), packs the lanes, runs one call, checks every output |
 
 ## The tile contract
 
@@ -69,13 +69,11 @@ iverilog -g2005 -I vec -I ../../sources_1/new -o tb tb_axi_controller.v ../../so
 python3 gen_fp_vectors.py fpvec && iverilog -g2005 -I ../../sources_1/new -o tbfp tb_fp32.v && vvp tbfp +dir=fpvec
 ```
 
-Or simulate exactly what the board test sends: build `lineartest` natively
-(`g++ -O2 -std=c++17 -ffp-contract=off -I../../../../../driver ../../../../../app/lineartest.cpp -o lt -pthread`),
-run `./lt 256 1024 1 vec`, then the same `iverilog` line. To test your own
-tile, replace `../../sources_1/new/tile_ref.v` with it and change the instance in the bench.
+To test your own tile, replace `../../sources_1/new/tile_ref.v` with it and
+change the instance in the bench.
 
 Passes in Icarus for (N, K) = (128, 256), (256, 128), (128, 1024), (128, 3072),
-(512, 256), and on `lineartest`'s own data (256x1024, 128x3072). With K = 3200
+(512, 256), and on the board test's data (256x1024, 128x3072). With K = 3200
 (G = 25) the controller raises `err` and sends nothing, as it should.
 
 ## Block design (multi_hp project, replacing lane_checker)
@@ -116,10 +114,9 @@ round) is the likely one; split it again and add a stage to the pipeline in
 make -C app lineartest
 # on the board, after loading the app
 sudo insmod ~/mydma.ko max_xfer=1048576
-sudo ./lineartest                 # N = 1024, K = 1024
-sudo ./lineartest 4096 1024 5     # qkv shape, 5 calls back to back
-# call 0: 4096 of 4096 outputs received, 0 wrong, weights streamed in ... us -> OK
-# PASS
+sudo ./lineartest                 # N = K = 1024 (constants at the top of the source)
+# received 4096 result bytes, weights streamed in ... us
+# 0 of 1024 outputs wrong -> PASS
 ```
 
 If it hangs for 3 s and the DMA times out, check `err` on an ILA. It latches

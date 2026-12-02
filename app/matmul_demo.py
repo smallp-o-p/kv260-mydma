@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-matmul_demo.py - one 16 x 16 FP8 matmul on the systolic array (hw/matmul_demo).
+matmul_demo.py - one 16 x 16 FP8 matmul on the systolic array (hw/demos/matmul).
 
     C = A @ B      A: 16 x K, B: K x 16, both quantized to E4M3 (FP8)
 
@@ -12,7 +12,7 @@ On the board (matmul_demo bitstream loaded, mydma.ko inserted):
 
 On a PC, to make the vectors the simulation reads:
 
-    python3 app/matmul_demo.py --dump hw/matmul_demo
+    python3 app/matmul_demo.py --dump hw/demos/matmul
 
 What it does:
   1. Make A and B as float32, quantize every element to an E4M3 code
@@ -48,7 +48,7 @@ K_MAX = 2048              # no 48-bit sum can overflow up to here
 BUF_SIZE = 1 << 20        # MYDMA_BUF_SIZE: the tx and rx buffers
 
 # --------------------------------------------------------------------------- #
-# The stream format (must match hw/matmul_demo/matmul_demo.v)
+# The stream format (must match hw/demos/matmul/matmul_demo.v)
 # --------------------------------------------------------------------------- #
 
 def pack_stream(a_codes: np.ndarray, b_codes: np.ndarray) -> bytes:

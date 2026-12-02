@@ -1,7 +1,7 @@
-// Device tree overlay for the standalone matmul demo (hw/matmul_demo/build_bd.tcl)
+// Device tree overlay for the standalone matmul demo (hw/demos/matmul/build_bd.tcl)
 // on the KV260 (PetaLinux 2022.2). Loaded by `xmutil loadapp matmul_demo`.
 //
-// Package:  APP=matmul_demo bash hw/package.sh hw/matmul_demo/matmul_demo.bit
+// Package:  APP=matmul_demo bash hw/package.sh hw/demos/matmul/matmul_demo.bit
 //
 // The only CPU-visible thing in the PL is the DMA:
 //   axi_dma_0 @ 0xA000_0000  AXI DMA, MM2S + S2MM, 128-bit, on HP0.

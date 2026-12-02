@@ -20,10 +20,10 @@
 # Use (Vivado 2026.1):
 #   1. New RTL project, part xck26-sfvc784-2LV-c (or board "Kria KV260").
 #      A new project, not memory_thing: this design has its own top.
-#   2. Tcl console:  source <repo>/hw/matmul_demo/build_bd.tcl
+#   2. Tcl console:  source <repo>/hw/demos/matmul/build_bd.tcl
 #   3. Generate Bitstream. Copy <proj>.runs/impl_1/matmul_demo_bd_wrapper.bit
-#      to hw/matmul_demo/matmul_demo.bit.
-#   4. APP=matmul_demo bash hw/package.sh hw/matmul_demo/matmul_demo.bit
+#      to hw/demos/matmul/matmul_demo.bit.
+#   4. APP=matmul_demo bash hw/package.sh hw/demos/matmul/matmul_demo.bit
 #
 # The DMA settings that matter, and why:
 #   c_include_sg 1                 mydma uses xilinx_dma in scatter-gather mode
@@ -37,7 +37,7 @@
 
 # The RTL: the demo wrapper plus the accelerator's own array and PE.
 set here [file dirname [file normalize [info script]]]
-set rtl  [file normalize $here/../memory_thing/memory_thing.srcs/sources_1/new]
+set rtl  [file normalize $here/../../memory_thing/memory_thing.srcs/sources_1/new]
 foreach f [list $here/matmul_demo.v $rtl/systolic_tile.v $rtl/pe_mac.v] {
     if {[llength [get_files -quiet [file tail $f]]] == 0} { add_files -norecurse $f }
 }

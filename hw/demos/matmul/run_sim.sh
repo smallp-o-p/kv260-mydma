@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Simulate the matmul demo: bash hw/matmul_demo/run_sim.sh [verilator|iverilog]
+# Simulate the matmul demo: bash hw/demos/matmul/run_sim.sh [verilator|iverilog]
 #   Regenerates the golden vectors if numpy is there, then runs tb_matmul_demo.v.
 #   Verilator (5.x) is the default; Icarus works too but takes about a minute.
 set -euo pipefail
-cd "$(dirname "$0")/../.."            # repo root: the tb reads hw/matmul_demo/demo_*.hex
+cd "$(dirname "$0")/../../.."          # repo root: the tb reads hw/demos/matmul/demo_*.hex
 SIM=${1:-verilator}
 S=hw/memory_thing/memory_thing.srcs/sources_1/new
-SRCS="hw/matmul_demo/tb_matmul_demo.v hw/matmul_demo/matmul_demo.v $S/systolic_tile.v $S/pe_mac.v"
+SRCS="hw/demos/matmul/tb_matmul_demo.v hw/demos/matmul/matmul_demo.v $S/systolic_tile.v $S/pe_mac.v"
 
 if python3 -c "import numpy" 2>/dev/null; then
-    python3 app/matmul_demo.py --dump hw/matmul_demo
+    python3 app/matmul_demo.py --dump hw/demos/matmul
 fi
 
 case $SIM in

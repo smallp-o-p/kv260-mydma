@@ -27,7 +27,7 @@
 //   t_done    1 = no step in flight anywhere, every sum is final.
 //   t_c       row 0's sums, column c in [44c +: 44]. Held until t_clear.
 //   t_c_all   every PE's full 48-bit sum, PE(r, c) in [48(r*N + c) +: 48].
-//             Only the standalone matmul demo (hw/matmul_demo) reads it; left
+//             Only the standalone matmul demo (hw/demos/matmul) reads it; left
 //             open, as behind axi_controller, it costs nothing.
 //
 // ROWS = 1 is all decode needs (one token): a 1 x 16 slice of the array, 16

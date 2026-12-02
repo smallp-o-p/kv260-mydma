@@ -21,6 +21,7 @@ modules.order
 /app/lineartest
 /app/dmatest_rw
 /app/bwtest
+/app/memtest
 
 # clangd
 compile_commands.json
@@ -47,6 +48,6 @@ webtalk*
 *.bak
 hw/memory_thing/DDR_Access/
 
-# Simulation build output (hw/matmul_demo/run_sim.sh)
+# Simulation build output (hw/demos/matmul/run_sim.sh)
 /build/
 __pycache__/

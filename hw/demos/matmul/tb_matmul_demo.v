@@ -3,16 +3,16 @@
 // every one of the 256 results.
 //
 //   1. The demo case: demo_in.hex / demo_out.hex, written by
-//      `python3 app/matmul_demo.py --dump hw/matmul_demo` (random floats
+//      `python3 app/matmul_demo.py --dump hw/demos/matmul` (random floats
 //      quantized with fp8_golden). Prints the top-left of C.
 //   2. Random cases: K = 1, 2, 3, 16, 100, then K = 2048 with every value
 //      +448 and then -448 * +448 (the largest sums), then random K with all
 //      256 codes (NaN codes count as 0). Expected sums computed here.
 //   Every case uses random gaps on the input and random TREADY on the output.
 //
-// Run:  bash hw/matmul_demo/run_sim.sh            (Verilator 5, a few seconds)
-//        bash hw/matmul_demo/run_sim.sh iverilog   (Icarus, about a minute)
-// Run it from the repo root so it finds hw/matmul_demo/demo_*.hex.
+// Run:  bash hw/demos/matmul/run_sim.sh            (Verilator 5, a few seconds)
+//        bash hw/demos/matmul/run_sim.sh iverilog   (Icarus, about a minute)
+// Run it from the repo root so it finds hw/demos/matmul/demo_*.hex.
 
 module tb_matmul_demo;
     localparam N = 16, KMAX = 2048, RANDOM_CASES = 4;
@@ -123,8 +123,8 @@ module tb_matmul_demo;
         repeat (3) @(negedge clk);
 
         // 1. the demo case from the Python golden model
-        $readmemh("hw/matmul_demo/demo_in.hex", demo_in);
-        $readmemh("hw/matmul_demo/demo_out.hex", want);
+        $readmemh("hw/demos/matmul/demo_in.hex", demo_in);
+        $readmemh("hw/demos/matmul/demo_out.hex", want);
         nbeats = demo_in[0];
         for (i = 0; i < nbeats; i = i + 1) beats[i] = demo_in[i + 1];
         run_case("demo (fp8_golden)");
