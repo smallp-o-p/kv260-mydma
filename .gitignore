@@ -47,6 +47,3 @@ webtalk*
 # Editor/backup copies and stray board-folder copies
 *.bak
 hw/memory_thing/DDR_Access/
-
-# Vivado project made by hw/demos/memory/make_project.tcl
-hw/demos/memory/vivado/

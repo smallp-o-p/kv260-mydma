@@ -6,7 +6,7 @@
 #
 #   dmatest     - mmap + ioctl loopback test (needs the ioctl-capable driver)
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
-#   memtest     - memory-system demo (hw/demos/memory): every lane checked, bandwidth per lane
+#   memtest     - bandwidth test through hw/demos/memory/lane_checker.v, data checked
 
 # Plain `=`: make predefines CXX as g++, so `?=` would silently build for x86.
 # Still overridable: make CXX=...

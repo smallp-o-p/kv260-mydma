@@ -30,7 +30,7 @@ the board test for it is `app/lineartest.cpp`.
 | `app/lineartest.cpp` | Driver demo: one LINEAR call through the controller with one `MYDMA_STREAM_CMD`, every output checked |
 | `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
 | `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
-| `hw/demos/memory/`, `app/memtest.cpp` | Memory-system demo: the DMA shell with `lane_checker.v` instead of the matmul, every lane checked and timed (see its README) |
+| `hw/demos/memory/lane_checker.v`, `app/memtest.cpp` | Memory demo: put `lane_checker` where the matmul goes; `memtest` streams all four lanes once, checks what arrived, prints the bandwidth |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
 | `hw/memory_thing/memory_thing.srcs/sim_1/new/` | Test benches and vector generators |
