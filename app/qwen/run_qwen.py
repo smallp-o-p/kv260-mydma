@@ -12,6 +12,8 @@ On the board:
 
 Decoding uses the lean decoder in lean_qwen.py (FP32 on the CPU, preallocated KV
 cache, no generate()). --hf runs transformers' generate() instead, for comparison.
+The first run quantizes lm_head and packs every weight matrix (about 2 minutes)
+and saves the result in kv260-cache/ next to the model; later runs load that.
 --profile [N] adds a cProfile of the generation (top N functions by own time).
 --backend golden runs the bit-exact software model instead of the board (any machine).
 """
@@ -89,8 +91,11 @@ def generate(args):
 
     t = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(args.model)
+    cache = args.cache
+    if cache is None:
+        cache = os.path.join(os.path.dirname(os.path.abspath(args.model)), "kv260-cache")
     model = load_qwen3_fp8(args.model, backend=backend, lm_head_fp8=not args.cpu_lm_head,
-                           dtype=torch.float32 if args.fp32 else torch.bfloat16)
+                           dtype=torch.float32 if args.fp32 else torch.bfloat16, cache=cache or None)
     lean = None
     if not args.hf:
         from lean_qwen import LeanQwen3
@@ -180,6 +185,9 @@ def main():
     ap.add_argument("--cpu-lm-head", action="store_true", help="keep lm_head on the CPU in BF16")
     ap.add_argument("--dev", default="/dev/mydma")
     ap.add_argument("--selftest", action="store_true", help="check the board on two random matrices and exit")
+    ap.add_argument("--cache", default=None, metavar="DIR",
+                    help="where to keep the quantized lm_head and packed weights (about 730 MB) so later "
+                         "loads skip quantizing; default: kv260-cache next to the model dir; '' disables")
     ap.add_argument("--hf", action="store_true",
                     help="decode with transformers generate() instead of the lean decoder (slower; for comparison)")
     ap.add_argument("--fp32", action="store_true", help="with --hf: run the CPU side in FP32 instead of BF16")
