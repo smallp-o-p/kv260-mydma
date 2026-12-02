@@ -6,6 +6,7 @@
 #
 #   dmatest     - mmap + ioctl loopback test (needs the ioctl-capable driver)
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
+#   memtest     - memory-system demo (hw/demos/memory): every lane checked, bandwidth per lane
 
 # Plain `=`: make predefines CXX as g++, so `?=` would silently build for x86.
 # Still overridable: make CXX=...
@@ -14,7 +15,7 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 CPPFLAGS += -I../driver      # mydma_uapi.h, shared with the driver
 LDFLAGS  ?= -static -pthread
 
-PROGS = dmatest lineartest
+PROGS = dmatest lineartest memtest
 
 all: $(PROGS)
 
@@ -23,6 +24,9 @@ dmatest: dmatest.cpp ../driver/mydma_uapi.h
 
 lineartest: lineartest.cpp ../driver/mydma_uapi.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off $< -o $@ $(LDFLAGS)
+
+memtest: memtest.cpp ../driver/mydma_uapi.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 # For clangd: one entry per source, with the exact cross-compile command.
 compile_commands.json: Makefile

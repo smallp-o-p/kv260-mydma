@@ -1,5 +1,6 @@
 # Builds everything that goes onto the board, on every push:
-#   mydma.ko, the memory_thing and multi_hp app folders, the dmatest / lineartest binaries,
+#   mydma.ko, the memory_thing, multi_hp (and memdemo) app folders, the dmatest / lineartest /
+#   memtest binaries,
 #   and qwen/ (the Python scripts that run Qwen3 on the board).
 # Download them from the run's "kv260-board-files" artifact.
 name: build
@@ -42,6 +43,14 @@ jobs:
       - name: Package multi_hp app
         run: APP=multi_hp bash hw/package.sh hw/memory_thing/multi_hp.bit
 
+      # Memory-system demo (hw/demos/memory). Its bitstream only exists once
+      # make_project.tcl has been run in Vivado and memdemo.bit committed.
+      - name: Package memdemo app
+        run: |
+          if [ -f hw/demos/memory/memdemo.bit ]; then
+            APP=memdemo DTS=hw/multi_hp.dts bash hw/package.sh hw/demos/memory/memdemo.bit
+          fi
+
       - name: Build user-space test
         run: make -C app
 
@@ -51,9 +60,10 @@ jobs:
       - name: Collect board files
         run: |
           mkdir -p out/board/qwen
-          cp driver/mydma.ko app/dmatest app/lineartest out/board/
+          cp driver/mydma.ko app/dmatest app/lineartest app/memtest out/board/
           cp app/qwen/*.py out/board/qwen/
           cp -r out/memory_thing out/multi_hp out/board/
+          if [ -d out/memdemo ]; then cp -r out/memdemo out/board/; fi
 
       - uses: actions/upload-artifact@v4
         with:
