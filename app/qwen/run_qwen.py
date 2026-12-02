@@ -10,8 +10,6 @@ On the board:
     sudo -E python3 run_qwen.py --model /var/lib/docker/work/models/qwen3-fp8 \\
         --prompt "The capital of France is" -n 16
 
-The first run quantizes lm_head and packs every weight matrix (about 2 minutes)
-and saves the result in kv260-cache/ next to the model; later runs load that.
 --backend golden runs the bit-exact software model instead of the board (any machine).
 """
 from __future__ import annotations
@@ -60,10 +58,8 @@ def generate(args):
 
     t = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(args.model)
-    cache = args.cache
-    if cache is None:
-        cache = os.path.join(os.path.dirname(os.path.abspath(args.model)), "kv260-cache")
-    model = load_qwen3_fp8(args.model, backend=backend, lm_head_fp8=not args.cpu_lm_head, cache=cache or None)
+    model = load_qwen3_fp8(args.model, backend=backend, lm_head_fp8=not args.cpu_lm_head,
+                           lm_head_cache=args.lm_head_cache or os.path.join(args.model, "lm_head_fp8.npz"))
     load_s = time.perf_counter() - t
     print(f"loaded in {load_s:.1f} s, {accel_calls_per_token(model)} accelerator calls per token")
     if isinstance(backend, BoardBackend):
@@ -111,11 +107,10 @@ def main():
     ap.add_argument("-n", type=int, default=16, help="new tokens to generate")
     ap.add_argument("--backend", choices=("accel", "golden"), default="accel")
     ap.add_argument("--cpu-lm-head", action="store_true", help="keep lm_head on the CPU in BF16")
+    ap.add_argument("--lm-head-cache", metavar="NPZ",
+                    help="quantized lm_head file, written on the first run (default: <model>/lm_head_fp8.npz)")
     ap.add_argument("--dev", default="/dev/mydma")
     ap.add_argument("--selftest", action="store_true", help="check the board on two random matrices and exit")
-    ap.add_argument("--cache", default=None, metavar="DIR",
-                    help="where to keep the quantized lm_head and packed weights (about 730 MB) so later "
-                         "loads skip quantizing; default: kv260-cache next to the model dir; '' disables")
     args = ap.parse_args()
     return selftest(args.dev) if args.selftest else generate(args)
 
