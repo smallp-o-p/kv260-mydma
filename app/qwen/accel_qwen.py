@@ -206,10 +206,13 @@ def _quantize_lm_head(head):
     return codes, s
 
 
-def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=torch.bfloat16):
+def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=torch.bfloat16,
+                   lm_head_cache=None):
     """Builds Qwen3 from config (no transformers FP8 quantizer involved), loads the
     BF16 tensors normally and routes every FP8 Linear to the backend.
-    lm_head_fp8=False keeps lm_head on the CPU in BF16."""
+    lm_head_fp8=False keeps lm_head on the CPU in BF16.
+    lm_head_cache: an .npz path. If it exists, the FP8 lm_head is loaded from it;
+    otherwise lm_head is quantized and saved there. Delete it if the model changes."""
     from transformers import AutoConfig, AutoModelForCausalLM
     backend = make_backend(backend)
     cfg = AutoConfig.from_pretrained(path)
@@ -245,7 +248,14 @@ def load_qwen3_fp8(path, backend="accel", fuse=True, lm_head_fp8=True, dtype=tor
     if head is None:
         head = sd[emb_key]               # tied in Qwen3-0.6B
     if lm_head_fp8:
-        model.lm_head = AccelLinear(backend, *_quantize_lm_head(head))
+        if lm_head_cache and os.path.exists(lm_head_cache):
+            z = np.load(lm_head_cache)
+            codes, s = z["codes"], z["scales"]
+        else:
+            codes, s = _quantize_lm_head(head)
+            if lm_head_cache:
+                np.savez(lm_head_cache, codes=codes, scales=s)
+        model.lm_head = AccelLinear(backend, codes, s)
     else:
         sd["lm_head.weight"] = head
     model.load_state_dict(sd, strict=False, assign=True)

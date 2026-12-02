@@ -51,7 +51,7 @@ same granule sequence, so they line up beat for beat.
 | `../../sim_1/new/tb_systolic_tile.v` | The tile alone, every PE against a reference (`-DROWS=1 -DN=64` = the board's tile) |
 | `../../sim_1/new/gen_vectors.py` | Test vectors from `fp8_golden.py` (real quantized data) |
 | `../../sim_1/new/tb_fp32.v`, `../../sim_1/new/gen_fp_vectors.py` | Checks the fp32 functions alone against numpy |
-| `app/lineartest.cpp` (repo root) | Board test: random FP8 W and x, packs the lanes, runs the call, checks every output. Can also dump its data for the bench |
+| `app/lineartest.cpp` (repo root) | Board test and driver demo: random FP8 W and x (1024x1024), packs the lanes, runs one call, checks every output |
 
 ## The tile contract
 
@@ -97,13 +97,10 @@ iverilog -g2005 -DROWS=1 -DN=64 -o tbs tb_systolic_tile.v $S/systolic_tile.v $S/
 python3 gen_fp_vectors.py fpvec && iverilog -g2005 -I ../../sources_1/new -o tbfp tb_fp32.v && vvp tbfp +dir=fpvec
 ```
 
-Or simulate exactly what the board test sends: build `lineartest` natively
-(`g++ -O2 -std=c++17 -ffp-contract=off -I../../../../../driver ../../../../../app/lineartest.cpp -o lt -pthread`),
-run `./lt 256 1024 1 vec`, then the same `iverilog` line.
-
 Passes in Icarus for (N, K) = (128, 256), (256, 128), (128, 1024), (512, 256),
 (128, 3072), (1024, 1024) with no gaps, `tile_ref` with 30 extra clocks, and
-on `lineartest`'s own data (256x1024, 128x3072, 1024x2048).
+on the board test's data (256x1024, 128x3072, 1024x2048, dumped by the
+older `lineartest`).
 `-DTILE_REF -DDONE_EARLY=2` fails, as it should. With K = 3200 (G = 25) the
 controller raises `err` and sends nothing.
 
@@ -175,10 +172,9 @@ round) is the likely one; split it again and add a stage to the pipeline in
 make -C app lineartest
 # on the board, after loading the app
 sudo insmod ~/mydma.ko max_xfer=1048576
-sudo ./lineartest                 # N = 1024, K = 1024
-sudo ./lineartest 4096 1024 5     # qkv shape, 5 calls back to back
-# call 0: 4096 of 4096 outputs received, 0 wrong, weights streamed in ... us -> OK
-# PASS
+sudo ./lineartest                 # N = K = 1024 (constants at the top of the source)
+# received 4096 result bytes, weights streamed in ... us
+# 0 of 1024 outputs wrong -> PASS
 ```
 
 If it hangs for 3 s and the DMA times out, check `err` on an ILA. It latches
