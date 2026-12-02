@@ -27,7 +27,7 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/mydma_uapi.h` | The `ioctl`/`mmap` interface, shared by the driver and user programs |
 | `driver/Makefile`, `driver/build.sh` | Kbuild file; script that fetches the matching kernel source and builds `mydma.ko` |
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
-| `app/lineartest.cpp` | One LINEAR call through the controller, every output checked |
+| `app/lineartest.cpp` | Driver demo: one LINEAR call through the controller with one `MYDMA_STREAM_CMD`, every output checked |
 | `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
 | `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
 | `hw/demos/memory/`, `app/memtest.cpp` | Memory-system demo: the DMA shell with `lane_checker.v` instead of the matmul, every lane checked and timed (see its README) |
@@ -99,7 +99,7 @@ sudo xmutil unloadapp
 sudo xmutil loadapp multi_hp
 sudo insmod ~/mydma.ko max_xfer=1048576
 dmesg | grep mydma          # "ready" plus one "w<i>=..." line per weight engine
-sudo ./lineartest           # one LINEAR call, N = K = 1024 (see the source for options)
+sudo ./lineartest           # one LINEAR call, N = K = 1024, every output checked
 ```
 
 ### Python packages for Qwen3 on the board
