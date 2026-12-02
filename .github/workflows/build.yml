@@ -51,7 +51,7 @@ jobs:
       - name: Collect board files
         run: |
           mkdir -p out/board/qwen
-          cp driver/mydma.ko app/dmatest app/lineartest out/board/
+          cp driver/mydma.ko app/lineartest out/board/
           cp app/qwen/*.py out/board/qwen/
           cp -r out/memory_thing out/multi_hp out/board/
 

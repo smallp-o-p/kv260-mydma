@@ -14,12 +14,9 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 CPPFLAGS += -I../driver      # mydma_uapi.h, shared with the driver
 LDFLAGS  ?= -static -pthread
 
-PROGS = dmatest lineartest
+PROGS = lineartest
 
 all: $(PROGS)
-
-dmatest: dmatest.cpp ../driver/mydma_uapi.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 lineartest: lineartest.cpp ../driver/mydma_uapi.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffp-contract=off $< -o $@ $(LDFLAGS)
