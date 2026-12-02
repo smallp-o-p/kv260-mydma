@@ -29,6 +29,7 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
 | `app/lineartest.cpp` | One LINEAR call through the controller, every output checked |
 | `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
+| `app/matmul_demo.py`, `hw/matmul_demo/` | Standalone demo of the systolic array: one 16 x 16 FP8 matmul per DMA call, with its own Vivado design, overlay and testbench ([README](hw/matmul_demo/README.md)) |
 | `app/dmatest.cpp` | Loopback test over `MYDMA_XFER_CMD` (needs a loopback bitstream) |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
