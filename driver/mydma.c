@@ -195,6 +195,7 @@ struct mydma_chan {
 struct mydma {
   struct device *dev;
   struct mydma_weight_channel weight_channels[MYDMA_W_NUM_CHANNELS];
+  u32 w_mask; /* bit i = weight engine w<i> is in the device tree */
   struct mydma_chan act_tx;
   struct mydma_chan act_rx;
   struct miscdevice misc; /* embedded, so container_of() can find us */
@@ -438,10 +439,11 @@ static long mydma_ioctl_info(struct mydma *md, unsigned int cmd,
   mydma_info_args args = {};
   unsigned i;
 
-  args.w_mask = 0xF; // 0b1111
+  args.w_mask = md->w_mask;
 
   for (i = 0; i < MYDMA_W_NUM_CHANNELS; i++) {
-    args.w_buf_bytes[i] = MYDMA_WEIGHT_BUF_SIZE;
+    if (md->w_mask & (1u << i))
+      args.w_buf_bytes[i] = MYDMA_WEIGHT_BUF_SIZE;
   }
 
   if (copy_to_user((void __user *)arg, &args, sizeof(args)))
@@ -477,7 +479,7 @@ static long mydma_ioctl_stream(struct mydma *md, unsigned int cmd,
     return -EFAULT;
 
   args.mask &= MYDMA_W_MASK;
-  if (args.mask == 0) {
+  if (args.mask == 0 || (args.mask & ~md->w_mask)) {
     return -EINVAL;
   }
 
@@ -664,6 +666,8 @@ static int mydma_mmap(struct file *fp, struct vm_area_struct *vma) {
   }
 
   if (is_weight_channel_offset) {
+    if (!(md->w_mask & (1u << i)))
+      return -EINVAL; /* this design has no engine w<i> */
     p_weight_channel = md->weight_channels + i;
   } else if (vma->vm_pgoff == 0) {
     p_channel = &md->act_tx;
@@ -695,6 +699,15 @@ static int mydma_chan_init_weight(struct device *dev,
                                   const char *name) {
   c->dev = dev;
   c->name = name;
+  c->channel = NULL;
+
+  /*
+   * A design without this engine (e.g. the standalone matmul demo, which
+   * only has tx and rx) leaves it out of dma-names. That is not an error:
+   * the lane just stays absent from w_mask.
+   */
+  if (of_property_match_string(dev->of_node, "dma-names", name) < 0)
+    return 0;
 
   c->channel = dma_request_chan(dev, name);
   if (IS_ERR(c->channel)) {
@@ -770,10 +783,10 @@ static void mydma_chan_free(struct mydma_chan *c) {
 }
 
 static void mydma_weight_channel_free(struct mydma_weight_channel *c) {
-  if (c->channel) {
-    dmaengine_terminate_sync(c->channel);
-    dma_release_channel(c->channel);
-  }
+  if (!c->channel)
+    return; /* engine not in this design: nothing was allocated */
+  dmaengine_terminate_sync(c->channel);
+  dma_release_channel(c->channel);
   dma_free_noncoherent(c->dma_device, MYDMA_WEIGHT_BUF_SIZE, c->dma_buffer,
                        c->bus_addr, DMA_TO_DEVICE);
 }
@@ -843,6 +856,8 @@ static int mydma_probe(struct platform_device *pdev) {
                                  weight_channel_names[i]);
     if (ret)
       goto err_weights;
+    if (md->weight_channels[i].channel)
+      md->w_mask |= 1u << i;
   }
 
   ret = mydma_chan_init(dev, &md->act_tx, "tx", &md->act_rx);
@@ -864,9 +879,9 @@ static int mydma_probe(struct platform_device *pdev) {
 
   /* Stash our struct so remove() can find it from the platform device. */
   platform_set_drvdata(pdev, md);
-  dev_info(dev, "ready: tx=%s rx=%s, max_xfer=%u, /dev/%s\n",
+  dev_info(dev, "ready: tx=%s rx=%s, weight engines 0x%x, max_xfer=%u, /dev/%s\n",
            dma_chan_name(md->act_tx.chan), dma_chan_name(md->act_rx.chan),
-           max_xfer, DRV_NAME);
+           md->w_mask, max_xfer, DRV_NAME);
   return 0;
 
   /* Error unwinding: each label undoes the steps that succeeded before it. */
