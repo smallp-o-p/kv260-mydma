@@ -1,8 +1,8 @@
 `timescale 1ns / 1ps
 // tile_ref.v - reference tile with the ports axi_controller expects.
 //
-// Decode only: it computes row 0 (one token) of the 16x16 tile, which is all
-// decode needs. Use it to bring the whole chain up on the board, and as the
+// Decode only: it computes row 0 (one token), which is all decode needs:
+// a 1 x N row, N = 64 columns (axi_controller pops all four lanes at once). Use it to bring the whole chain up on the board, and as the
 // contract your systolic tile has to meet:
 //
 //   * A step happens on a clock with t_valid = 1. Stalls (t_valid = 0) can
@@ -30,18 +30,18 @@
 // The last step is registered on edge T and its sum lands on edge T + 4.
 // Like pe_dsp48e2, the weight keeps one bit of its shift back so it
 // fits the DSP's 18-bit B port, and A is doubled instead (d = 1): one
-// 20 x 18 multiply per column, 16 DSPs. EXTRA_LAT delays t_c by that many
+// 20 x 18 multiply per column, N DSPs. EXTRA_LAT delays t_c by that many
 // more clocks, to imitate a bigger tile in simulation. t_done follows: a
 // valid bit rides along every stage (v), and t_done = no bit set.
 
 module tile_ref #(
-    parameter N = 16,
+    parameter N = 64,
     parameter EXTRA_LAT = 0
 )(
     input  wire              aclk,
     input  wire              aresetn,
     input  wire              t_valid, t_clear,
-    input  wire [8*N-1:0]    t_a,
+    input  wire [127:0]      t_a,
     input  wire [8*N-1:0]    t_b,
     output wire [N*44-1:0]   t_c,
     output wire              t_done

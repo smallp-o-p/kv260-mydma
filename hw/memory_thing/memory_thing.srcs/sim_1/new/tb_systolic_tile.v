@@ -9,18 +9,22 @@
 //   that t_c is row 0.
 //
 //   iverilog -g2005 -o tbs tb_systolic_tile.v ../../sources_1/new/systolic_tile.v ../../sources_1/new/pe_mac.v && vvp tbs
-//   (-DROWS=1 for the decode build; default 16)
+//   (-DROWS=1 -DN=64 for the decode build; default 16 x 16)
 `ifndef ROWS
  `define ROWS 16
 `endif
+`ifndef N
+ `define N 16
+`endif
 module tb_systolic_tile;
-    localparam N = 16, ROWS = `ROWS, GROUPS = 40, STEPS = 128;
+    localparam N = `N, ROWS = `ROWS, GROUPS = 40, STEPS = 128;
 
     reg clk = 0, rstn = 0;
     always #2 clk = ~clk;
 
     reg              t_valid = 0, t_clear = 0;
-    reg  [8*N-1:0]   t_a = 0, t_b = 0;
+    reg  [127:0]     t_a = 0;
+    reg  [8*N-1:0]   t_b = 0;
     wire             t_done;
     wire [N*44-1:0]  t_c;
     systolic_tile #(.N(N), .ROWS(ROWS)) tile (
@@ -48,13 +52,13 @@ module tb_systolic_tile;
     integer q;
     always @(posedge clk) begin
         for (q = 0; q < ROWS*N; q = q + 1) begin
-            if (done_q && !t_clear_q && tile.p[q] !== prev[q]) early = early + 1;
+            if (done_q && !t_clear_q && !t_clear_q2 && tile.p[q] !== prev[q]) early = early + 1;
             prev[q] <= tile.p[q];
         end
         done_q <= t_done;
     end
-    reg t_clear_q = 0;
-    always @(posedge clk) t_clear_q <= t_clear;
+    reg t_clear_q = 0, t_clear_q2 = 0;      // the tile registers t_clear once, so sums clear a clock later
+    always @(posedge clk) begin t_clear_q <= t_clear; t_clear_q2 <= t_clear_q; end
 
     initial begin
         repeat (5) @(posedge clk);
@@ -65,12 +69,14 @@ module tb_systolic_tile;
             for (r = 0; r < ROWS*N; r = r + 1) want[r] = 0;
             for (k = 0; k < STEPS; k = k + 1) begin
                 while (($random & 3) == 0) begin t_valid = 0; @(negedge clk); end   // random gap
-                for (r = 0; r < N; r = r + 1) begin
-                    // groups 0/1: the largest sums (+448 * +448, -448 * +448)
+                // groups 0/1: the largest sums (+448 * +448, -448 * +448)
+                for (r = 0; r < 16; r = r + 1) begin
                     ca = (g == 0) ? 8'h7e : (g == 1) ? 8'hfe : $random;
-                    cb = (g < 2) ? 8'h7e : $random;
                     t_a[8*r +: 8] = ca;
-                    t_b[8*r +: 8] = cb;
+                end
+                for (c = 0; c < N; c = c + 1) begin
+                    cb = (g < 2) ? 8'h7e : $random;
+                    t_b[8*c +: 8] = cb;
                 end
                 for (r = 0; r < ROWS; r = r + 1)
                     for (c = 0; c < N; c = c + 1)

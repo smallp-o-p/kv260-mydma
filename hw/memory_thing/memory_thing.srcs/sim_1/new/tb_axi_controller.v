@@ -4,17 +4,22 @@
 //   gen_vectors.py writes the lane streams, the activation words (codes, then
 //   s_a) and the expected fp32 outputs (fp8_golden.golden_linear_q). This bench:
 //     * models the activation buffer (loaded / beat_count / rel, 2-clock reads)
-//     * drives the 4 weight lanes with random tvalid gaps
-//     * uses tile_ref.v (row-0 reference tile) with t_c delayed EXTRA_LAT
-//       clocks, like a real 16x16 tile; the controller waits for its t_done.
-//       -DDONE_EARLY=2 raises t_done two clocks too early, which must FAIL
-//       (proves the bench catches a done flag that runs ahead of t_c).
-//       One clock early still passes: level 2 copies t_c the clock after
-//       the controller leaves WAIT.
+//     * drives the 4 weight lanes with random tvalid gaps, independently per
+//       lane (the controller pops all four in lockstep). -DNOGAP: no gaps,
+//       to measure the controller's own overhead.
+//     * uses the board's tile: systolic_tile.v (N = 64, ROWS = 1) + pe_mac.v.
+//       -DTILE_REF uses tile_ref.v instead, with t_c delayed EXTRA_LAT
+//       clocks; the controller waits for its t_done.
+//       -DTILE_REF -DDONE_EARLY=2 raises t_done two clocks too early, which
+//       must FAIL (proves the bench catches a done flag that runs ahead of
+//       t_c). One clock early still passes: level 2 copies t_c the clock
+//       after the controller leaves WAIT.
 //     * holds m_res_tready low at random and checks every output bit for bit, and TLAST
 //   It runs CALLS calls back to back to exercise rel -> IDLE -> next load.
 //
-//   iverilog -g2005 -I <vecdir> -I ../../sources_1/new -o tb tb_axi_controller.v ../../sources_1/new/axi_controller.v ../../sources_1/new/tile_ref.v ../../sources_1/new/level2.v && vvp tb
+//   S=../../sources_1/new
+//   iverilog -g2005 -I <vecdir> -I $S -o tb tb_axi_controller.v $S/axi_controller.v $S/level2.v $S/systolic_tile.v $S/pe_mac.v && vvp tb
+//   iverilog -g2005 -DTILE_REF -I <vecdir> -I $S -o tb tb_axi_controller.v $S/axi_controller.v $S/level2.v $S/tile_ref.v && vvp tb
 `include "params.vh"
 
 module lane_src #(parameter FILE = "", parameter LEN = 1) (
@@ -36,7 +41,11 @@ module lane_src #(parameter FILE = "", parameter LEN = 1) (
             if (tvalid && tready) ptr <= ptr + 1;
             // AXI rule: once tvalid is up it stays up until the beat moves
             if (!tvalid || tready)
-                tvalid <= (((tvalid && tready) ? ptr + 1 : ptr) < LEN) && (($random & 3) != 0);
+`ifdef NOGAP
+                tvalid <= (((tvalid && tready) ? ptr + 1 : ptr) < LEN);
+`else
+                tvalid <= (((tvalid && tready) ? ptr + 1 : ptr) < LEN) && (($random & 7) != 0);
+`endif
         end
     end
 endmodule
@@ -76,16 +85,23 @@ module tb_axi_controller;
     lane_src #(.FILE({`VDIR, "/port2.hex"}), .LEN(LEN)) L2 (clk, rstn, restart, w_tvalid[2], w_tdata[2], w_tlast[2], w_tready[2]);
     lane_src #(.FILE({`VDIR, "/port3.hex"}), .LEN(LEN)) L3 (clk, rstn, restart, w_tvalid[3], w_tdata[3], w_tlast[3], w_tready[3]);
 
-    // ---------------- tile: the synthesizable reference tile ----------------
-    // EXTRA_LAT makes t_c late, like a real 16x16 systolic tile.
+    // ---------------- tile: 1 x 64 row ----------------
     wire t_valid, t_clear, tile_done;
-    wire [127:0] t_a, t_b;
-    wire [16*44-1:0] t_c;
+    wire [127:0] t_a;
+    wire [64*8-1:0] t_b;
+    wire [64*44-1:0] t_c;
     integer steps = 0;
     always @(posedge clk) if (t_valid) steps = steps + 1;
-    tile_ref #(.N(16), .EXTRA_LAT(EXTRA_LAT)) tile (
+`ifdef TILE_REF
+    // EXTRA_LAT makes t_c late, like a bigger tile.
+    tile_ref #(.N(64), .EXTRA_LAT(EXTRA_LAT)) tile (
         .aclk(clk), .aresetn(rstn), .t_valid(t_valid), .t_clear(t_clear),
         .t_a(t_a), .t_b(t_b), .t_c(t_c), .t_done(tile_done));
+`else
+    systolic_tile #(.N(64), .ROWS(1)) tile (
+        .aclk(clk), .aresetn(rstn), .t_valid(t_valid), .t_clear(t_clear),
+        .t_a(t_a), .t_b(t_b), .t_c(t_c), .t_done(tile_done));
+`endif
 `ifdef DONE_EARLY
     // ignore the tile's last DONE_EARLY stages: done that many clocks before t_c is final
     wire t_done = ~|tile.v[4+EXTRA_LAT-`DONE_EARLY:1];
@@ -148,8 +164,8 @@ module tb_axi_controller;
                 if ($time - t0 > 4 * 1000000) begin $display("FAIL: timeout in call %0d (%0d outputs, err = %b)", k, got_sums, err); $finish; end
             end
             cyc = ($time - t0) / 4;
-            $display("call %0d: %0d outputs, %0d tile steps, %0d clocks, %0d lane beats each",
-                     k, got_sums, steps, cyc, LEN);
+            $display("call %0d: %0d outputs, %0d tile steps, %0d clocks, %0d lane beats each (%0d%% of a beat per clock per lane)",
+                     k, got_sums, steps, cyc, LEN, 100 * LEN / cyc);
             if (got_sums != NWORDS) begin $display("FAIL: expected %0d values", NWORDS); bad = bad + 1; end
             steps = 0;
             restart <= 1; @(posedge clk); restart <= 0;   // DMAs re-armed for the next call
@@ -158,7 +174,11 @@ module tb_axi_controller;
         if (err) begin $display("FAIL: err raised"); bad = bad + 1; end
         if (lasts != CALLS) begin $display("FAIL: %0d TLASTs for %0d calls", lasts, CALLS); bad = bad + 1; end
         if (bad != 0) $display("FAIL: %0d errors", bad);
-        else          $display("PASS (tile latency %0d, t_done): %0d calls x %0d fp32 outputs (G = %0d), bit-exact with golden_linear_q", 4 + EXTRA_LAT, CALLS, NOUT, G);
+`ifdef TILE_REF
+        else          $display("PASS (tile_ref, latency %0d, t_done): %0d calls x %0d fp32 outputs (G = %0d), bit-exact with golden_linear_q", 4 + EXTRA_LAT, CALLS, NOUT, G);
+`else
+        else          $display("PASS (systolic_tile 1x64): %0d calls x %0d fp32 outputs (G = %0d), bit-exact with golden_linear_q", CALLS, NOUT, G);
+`endif
         $finish;
     end
 endmodule
