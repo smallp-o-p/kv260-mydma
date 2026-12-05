@@ -29,7 +29,7 @@ the board test for it is `app/lineartest.cpp`.
 | `driver/kconfig.txt` | The board kernel's config (`zcat /proc/config.gz`) |
 | `app/lineartest.cpp` | Driver demo: one LINEAR call through the controller with one `MYDMA_STREAM_CMD`, every output checked |
 | `app/qwen/` | Qwen3 on the board: `run_qwen.py` (run + timing, `--selftest`), `accel_qwen.py` (model loader, backends), `mydma.py` (driver interface), `fp8_golden.py` (bit-exact spec of the PL) |
-| `hw/demos/memory/lane_checker.v`, `app/memtest.cpp` | Memory demo: `lane_checker` (where the matmul goes) sinks the weight lanes and loops the activation lane back; `memtest [KiB] [runs]` times 1 to 4 lanes and checks the looped data byte for byte |
+| `hw/demos/memory/lane_checker.v`, `app/memtest.cpp` | Memory demo: `lane_checker` (where the matmul goes) loops the activation lane back and appends a checksum of each weight lane; `memtest [KiB] [runs]` times 1 to 4 lanes and checks both |
 | `hw/memory_thing/` | The Vivado 2026.1 project (`memory_thing.xpr`, block design `memthing`) |
 | `hw/memory_thing/memory_thing.srcs/sources_1/new/` | The RTL: `axi_controller.v`, `level2.v`, `tile_ref.v`, `fp32_funcs.vh`, `activation_buffer.v`, `lane_checker.v` |
 | `hw/memory_thing/memory_thing.srcs/sim_1/new/` | Test benches and vector generators |

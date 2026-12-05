@@ -5,7 +5,7 @@
 # so a dynamically linked binary would refuse to start there.
 #
 #   lineartest  - one LINEAR call through the controller (memory_thing.srcs/sources_1/new), every output checked
-#   memtest     - times 1-4 weight lanes through the loopback in hw/demos/memory/lane_checker.v, checks the looped data
+#   memtest     - times 1-4 weight lanes through hw/demos/memory/lane_checker.v, checks looped data + lane checksums
 
 # Plain `=`: make predefines CXX as g++, so `?=` would silently build for x86.
 # Still overridable: make CXX=...
