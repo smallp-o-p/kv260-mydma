@@ -1,24 +1,34 @@
-// lane_checker.v - stand-in for the matmul array in the multi_hp shell.
+// lane_checker.v - the PL end of the memory demo: a loopback plus a
+// checksum of every weight lane.
 //
-// Consumes the four weight streams (w0..w3) and the activation stream (act)
-// at full rate, and for every packet (one DMA transfer, ended by TLAST) it
-// writes ONE 128-bit result beat to the activation DMA's S2MM. So the data
-// flow is already the final one: four readers in, one writer out, and the
-// S2MM completion tells the driver the "computation" is done.
+// It sits where the matmul array normally goes, with the same ports:
+//   s_w0..s_w3 : weight lanes. Every beat is folded into that lane's checksum
+//                and dropped.
+//   s_act      : activation stream. Sent straight back out on m_res, byte for
+//                byte. Bits [3:0] of its first beat say which weight lanes
+//                this call uses (bit i = w<i>); the data is still looped
+//                unchanged.
+//   m_res      : to the activation DMA's S2MM.
 //
-// Result beat (128 bits, TLAST=1 on every beat):
-//   [63:0]    XOR of every input beat, folded to 64 bits (beat[127:64] ^ beat[63:0])
-//   [95:64]   number of beats in the packet
-//   [103:96]  input: 0..3 = w0..w3, 4 = act
-//   [127:104] 24'hC0FFEE, so a stale or zero buffer can't pass for a result
-// Software recomputes the XOR and count over its own buffer and compares.
+// One MYDMA_STREAM_CMD is one call. m_res carries the activation data
+// (without TLAST), then, once the activation packet and every weight lane in
+// the mask have seen TLAST, two more beats, the second with TLAST:
+//   beat A = {sum1, sum0}   (low 64 bits = w0)
+//   beat B = {sum3, sum2}
+// so the result in the rx buffer is the activation data followed by 32 bytes:
+// four little-endian 64-bit checksums, w0 first, 0 for an unused lane.
 //
-// Beats go out in the order the packets finish. While a lane's result is
-// waiting to go out, that lane holds TREADY low, so nothing is lost if the
-// next transfer starts before the S2MM has taken the result.
+// Checksum of a lane: for each 128-bit beat, sum = rotl(sum, 1) ^ hi ^ lo.
+// The rotate makes it notice beats that arrive in the wrong order, which a
+// plain XOR would not.
 //
-// In Vivado: Add Sources > this file, then Add Module > lane_checker. The
-// X_INTERFACE attributes give it AXI-Stream ports s_w0..s_w3, s_act, m_res.
+// A lane that has finished, and the activation lane once its TLAST has gone
+// through, hold TREADY low until the checksums are out, so the next call's
+// data can't mix in.
+//
+// In Vivado: Add Sources > this file, then right-click the block design >
+// Add Module > lane_checker. Connect FIFO i -> s_w<i>, axi_dma_4 MM2S -> s_act,
+// m_res -> axi_dma_4 S2MM, aclk = pl_clk0, aresetn = peripheral_aresetn.
 `timescale 1ns / 1ps
 
 module lane_checker (
@@ -65,73 +75,70 @@ module lane_checker (
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TVALID" *) output wire         m_res_tvalid,
     (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_res TREADY" *) input  wire         m_res_tready
 );
-    localparam N = 5;
+    // ---- the weight lanes as arrays -------------------------------------
+    wire [127:0] w_data [0:3];
+    assign w_data[0] = s_w0_tdata;  assign w_data[1] = s_w1_tdata;
+    assign w_data[2] = s_w2_tdata;  assign w_data[3] = s_w3_tdata;
+    wire [3:0] w_valid = {s_w3_tvalid, s_w2_tvalid, s_w1_tvalid, s_w0_tvalid};
+    wire [3:0] w_last  = {s_w3_tlast,  s_w2_tlast,  s_w1_tlast,  s_w0_tlast};
 
-    wire [127:0] tdata  [0:N-1];
-    wire [N-1:0] tvalid, tlast;
-    assign tdata[0] = s_w0_tdata;  assign tdata[1] = s_w1_tdata;
-    assign tdata[2] = s_w2_tdata;  assign tdata[3] = s_w3_tdata;
-    assign tdata[4] = s_act_tdata;
-    assign tvalid = {s_act_tvalid, s_w3_tvalid, s_w2_tvalid, s_w1_tvalid, s_w0_tvalid};
-    assign tlast  = {s_act_tlast,  s_w3_tlast,  s_w2_tlast,  s_w1_tlast,  s_w0_tlast};
+    // ---- state ----------------------------------------------------------
+    reg  [63:0] sum [0:3];   // checksum of each weight lane
+    reg  [3:0]  w_done;      // TLAST seen on this weight lane
+    reg         act_done;    // TLAST seen on the activation lane
+    reg         act_first;   // next activation beat is the first of the call
+    reg  [3:0]  mask;        // weight lanes in this call (first activation beat)
+    reg         trailer;     // sending the two checksum beats
+    reg         beat_b;      // ... and this is the second one
 
-    wire [N-1:0] pending;                 // result latched, not yet sent
-    wire [N-1:0] tready = ~pending;
-    assign {s_act_tready, s_w3_tready, s_w2_tready, s_w1_tready, s_w0_tready} = tready;
+    wire all_done = act_done && ((w_done & mask) == mask);
+    wire last_out = trailer && beat_b && m_res_tready;   // call finished
 
-    wire [63:0] res_x [0:N-1];            // finished packet, waiting to go out
-    wire [31:0] res_n [0:N-1];
+    // ---- weight lanes: always ready until their packet is done --------------
+    wire [3:0] w_ready = ~w_done;
+    wire [3:0] w_take  = w_valid & w_ready;
+    assign {s_w3_tready, s_w2_tready, s_w1_tready, s_w0_tready} = w_ready;
 
-    // Output: lowest-numbered pending lane goes first.
-    reg [2:0] sel;
-    integer j;
-    always @(*) begin
-        sel = 3'd0;
-        for (j = N - 1; j >= 0; j = j - 1)
-            if (pending[j])
-                sel = j;
-    end
-    assign m_res_tvalid = |pending;
-    assign m_res_tdata  = {24'hC0FFEE, 5'd0, sel, res_n[sel], res_x[sel]};
-    assign m_res_tkeep  = 16'hFFFF;
-    assign m_res_tlast  = 1'b1;
-    wire   sent = m_res_tvalid && m_res_tready;
+    // ---- activation lane: straight through to m_res --------------------------
+    wire act_pass = !act_done && !trailer;         // looping activation data now
+    assign s_act_tready = act_pass && m_res_tready;
+    wire act_take = s_act_tvalid && s_act_tready;
 
-    genvar i;
-    generate
-        for (i = 0; i < N; i = i + 1) begin : lane
-            reg  [63:0] acc_x, rx;        // running XOR / finished XOR
-            reg  [31:0] acc_n, rn;        // beats so far / finished count
-            reg         pend;
-            wire        take = tvalid[i] && !pend;
-            wire [63:0] fold = tdata[i][127:64] ^ tdata[i][63:0];
+    assign m_res_tvalid = act_pass ? s_act_tvalid : trailer;
+    assign m_res_tdata  = act_pass ? s_act_tdata
+                        : beat_b   ? {sum[3], sum[2]} : {sum[1], sum[0]};
+    assign m_res_tkeep  = act_pass ? s_act_tkeep : 16'hFFFF;
+    assign m_res_tlast  = trailer && beat_b;       // never on the activation data
 
-            assign pending[i] = pend;
-            assign res_x[i]   = rx;
-            assign res_n[i]   = rn;
-
-            always @(posedge aclk) begin
-                if (!aresetn) begin
-                    acc_x <= 64'd0;
-                    acc_n <= 32'd0;
-                    rx    <= 64'd0;
-                    rn    <= 32'd0;
-                    pend  <= 1'b0;
-                end else if (take && tlast[i]) begin
-                    rx    <= acc_x ^ fold;
-                    rn    <= acc_n + 32'd1;
-                    acc_x <= 64'd0;
-                    acc_n <= 32'd0;
-                    pend  <= 1'b1;        // take is 0 while pend, so no clash with sent
-                end else begin
-                    if (take) begin
-                        acc_x <= acc_x ^ fold;
-                        acc_n <= acc_n + 32'd1;
-                    end
-                    if (sent && sel == i)
-                        pend <= 1'b0;
+    integer i;
+    always @(posedge aclk) begin
+        if (!aresetn || last_out) begin
+            for (i = 0; i < 4; i = i + 1)
+                sum[i] <= 64'd0;
+            w_done    <= 4'd0;
+            act_done  <= 1'b0;
+            act_first <= 1'b1;
+            mask      <= 4'd0;
+            trailer   <= 1'b0;
+            beat_b    <= 1'b0;
+        end else begin
+            for (i = 0; i < 4; i = i + 1)
+                if (w_take[i]) begin
+                    sum[i] <= {sum[i][62:0], sum[i][63]} ^ w_data[i][127:64] ^ w_data[i][63:0];
+                    if (w_last[i])
+                        w_done[i] <= 1'b1;
                 end
+            if (act_take) begin
+                act_first <= 1'b0;
+                if (act_first)
+                    mask <= s_act_tdata[3:0];
+                if (s_act_tlast)
+                    act_done <= 1'b1;
             end
+            if (!trailer && all_done)
+                trailer <= 1'b1;
+            else if (trailer && m_res_tready)
+                beat_b <= 1'b1;              // beat A went out
         end
-    endgenerate
+    end
 endmodule
