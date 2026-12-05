@@ -33,15 +33,11 @@ jobs:
       - name: Build kernel module
         run: bash driver/build.sh
 
-      - name: Package Kria app
-        run: bash hw/package.sh
-
-      # Four-weight-engine shell. Packages whatever bitstream is committed at
-      # hw/memory_thing/multi_hp.bit, so copy Vivado's
-      # memory_thing.runs/impl_1/memthing_wrapper.bit there and commit it
-      # after each rebuild. bit2bin.py prints the bitstream's build date.
       - name: Package multi_hp app
         run: APP=multi_hp bash hw/package.sh hw/memory_thing/multi_hp.bit
+
+      - name: Package dma test
+        run: APP=dma_memory_test_wrapper bash hw/package.sh hw/memory_thing/dma_memory_test_wrapper.bit
 
       # Standalone matmul demo. Only once its bitstream is committed at
       # hw/demos/matmul/matmul_demo.bit (see hw/demos/matmul/README.md).
@@ -63,7 +59,7 @@ jobs:
           cp driver/mydma.ko app/lineartest app/memtest out/board/
           cp app/qwen/*.py out/board/qwen/
           cp app/matmul_demo.py out/board/
-          cp -r out/memory_thing out/multi_hp out/board/
+          cp -r out/multi_hp out/dma_memory_test_wrapper out/board/
           if [ -d out/matmul_demo ]; then cp -r out/matmul_demo out/board/; fi
 
       - uses: actions/upload-artifact@v4
