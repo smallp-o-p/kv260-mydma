@@ -26,6 +26,9 @@
 //   t_clear   zero every sum. Only comes while the tile is idle.
 //   t_done    1 = no step in flight anywhere, every sum is final.
 //   t_c       row 0's sums, column c in [44c +: 44]. Held until t_clear.
+//   t_c_all   every PE's full 48-bit sum, PE(r, c) in [48(r*N + c) +: 48].
+//             Only the standalone matmul demo (hw/demos/matmul) reads it; left
+//             open, as behind axi_controller, it costs nothing.
 //
 // ROWS = 1 is all decode needs (one token): a 1 x 16 slice of the array, 16
 // DSPs. With ROWS up to 16 the full array is built, but the controller only
@@ -45,7 +48,8 @@ module systolic_tile #(
     input  wire [8*N-1:0]    t_a,
     input  wire [8*N-1:0]    t_b,
     output reg               t_done,
-    output wire [N*44-1:0]   t_c
+    output wire [N*44-1:0]   t_c,
+    output wire [ROWS*N*48-1:0] t_c_all
 );
     // ------------------------------------------------------------------
     // Decoders: E4M3 code -> exact integer (value * 2^9).
@@ -131,15 +135,18 @@ module systolic_tile #(
     reg                dv_q [0:ROWS*N-1];
     wire signed [47:0] p    [0:ROWS*N-1];
 
-    always @(posedge aclk)
-        for (i = 0; i < ROWS*N; i = i + 1) begin
-            ah_q[i] <= ah[i];
-            bv_q[i] <= bv[i];
-            dv_q[i] <= dv[i];
-        end
-
     genvar r, c;
     generate
+        // one register per PE per direction (a generate loop rather than a
+        // for loop in one always block, so Verilator 5.020 accepts it too)
+        for (r = 0; r < ROWS*N; r = r + 1) begin : PIPE
+            always @(posedge aclk) begin
+                ah_q[r] <= ah[r];
+                bv_q[r] <= bv[r];
+                dv_q[r] <= dv[r];
+            end
+        end
+
         // input skew, rows: r registers on row r's a
         for (r = 0; r < ROWS; r = r + 1) begin : SKA
             if (r == 0) begin : NONE
@@ -197,6 +204,13 @@ module systolic_tile #(
         // row 0's sums out
         for (c = 0; c < N; c = c + 1) begin : OUT
             assign t_c[44*c +: 44] = p[c][43:0];
+        end
+
+        // every PE's sum out (the demo's 16 x 16 result)
+        for (r = 0; r < ROWS; r = r + 1) begin : ALL_R
+            for (c = 0; c < N; c = c + 1) begin : ALL_C
+                assign t_c_all[48*(r*N + c) +: 48] = p[r*N + c];
+            end
         end
     endgenerate
 endmodule

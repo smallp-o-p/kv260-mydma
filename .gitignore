@@ -47,3 +47,7 @@ webtalk*
 # Editor/backup copies and stray board-folder copies
 *.bak
 hw/memory_thing/DDR_Access/
+
+# Simulation build output (hw/demos/matmul/run_sim.sh)
+/build/
+__pycache__/
