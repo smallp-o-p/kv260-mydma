@@ -49,7 +49,7 @@ jobs:
           mkdir -p out/board/qwen
           cp driver/mydma.ko app/lineartest app/memtest out/board/
           cp app/qwen/*.py out/board/qwen/
-          cp -r out/multi_hp out/dma_memory_test_Wrapper out/board/
+          cp -r out/multi_hp out/dma_memory_test_wrapper out/board/
 
       - uses: actions/upload-artifact@v4
         with:
