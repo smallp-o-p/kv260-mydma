@@ -21,6 +21,7 @@ modules.order
 /app/lineartest
 /app/dmatest_rw
 /app/bwtest
+/app/memtest
 
 # clangd
 compile_commands.json
