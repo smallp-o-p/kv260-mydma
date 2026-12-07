@@ -13,6 +13,9 @@ On the board:
 Decoding uses the lean decoder in lean_qwen.py (FP32 on the CPU, preallocated KV
 cache, no generate()). --hf runs transformers' generate() instead, for comparison.
 --profile [N] adds a cProfile of the generation (top N functions by own time).
+--breakdown prints decode time per token split by op (norms, RoPE, attention, ...),
+which is what moving those ops into the PL would save. --ctx N times decode as if
+N tokens of context were already cached (the output text is then meaningless).
 --backend golden runs the bit-exact software model instead of the board (any machine).
 """
 from __future__ import annotations
@@ -106,7 +109,13 @@ def generate(args):
     enc = tok(args.prompt, return_tensors="pt")
     n_prompt = enc["input_ids"].shape[1]
     stamps = []                       # one per new token: stamps[0] = end of prefill
-    t_stats = {k: getattr(b, k, 0) for k in ("calls", "ioctl_s", "weights_ns", "quant_s", "copy_s")}
+    keys = ("calls", "ioctl_s", "weights_ns", "quant_s", "copy_s")
+    t_stats = {k: getattr(b, k, 0) for k in keys}
+    dec_stats = {}                    # backend stats at the end of prefill (--breakdown)
+    if args.breakdown:
+        if lean is None:
+            raise SystemExit("--breakdown needs the lean decoder (drop --hf)")
+        lean.prof = {}
 
     if lean is None:
         class Timed(TextStreamer):
@@ -131,12 +140,14 @@ def generate(args):
             def show(t):
                 nonlocal printed
                 stamps.append(time.perf_counter())
+                if len(stamps) == 1:
+                    dec_stats.update({k: getattr(b, k, 0) for k in keys})
                 new.append(t)
                 text = tok.decode(new, skip_special_tokens=True)
                 if not text.endswith("\ufffd"):            # wait for the rest of a multi-byte char
                     print(text[printed:], end="", flush=True)
                     printed = len(text)
-            lean.generate(enc["input_ids"][0], args.n, eos=eos, on_token=show)
+            lean.generate(enc["input_ids"][0], args.n, eos=eos, on_token=show, start_pos=args.ctx)
             return len(new)
 
     prof = None
@@ -165,11 +176,44 @@ def generate(args):
               f"({d['weights_ns'] / 1e9:.2f} s streaming weights), "
               f"{d['quant_s']:.2f} s quantizing into tx, {d['copy_s']:.2f} s reading rx; "
               f"{total - acc:.2f} s everything else on the CPU")
+    if args.breakdown and len(stamps) >= 2:
+        print_breakdown(lean.prof, b, dec_stats, len(stamps) - 1, stamps[-1] - stamps[0],
+                        args.ctx + n_prompt)
     if prof:
         import pstats
         print()
         pstats.Stats(prof).sort_stats("tottime").print_stats(args.profile)
     return 0
+
+
+def print_breakdown(prof, b, before, n, wall, ctx):
+    """Decode time per token by op, and which stage of the on-chip plan removes it."""
+    from accel_qwen import BoardBackend
+    ms = lambda s: 1e3 * s / n
+    rows = []
+    mm = prof.get("matmul", 0.0) + prof.get("lm_head", 0.0)
+    if isinstance(b, BoardBackend):
+        d = {k: getattr(b, k) - v for k, v in before.items()}
+        w = d["weights_ns"] / 1e9
+        rows += [("weights streaming (inside STREAM)", w, "PL: PR #8 / DDR"),
+                 (f"STREAM call overhead ({d['calls'] // n} calls/token)", d["ioctl_s"] - w, "stage 1: fewer calls"),
+                 ("activation quantize + write tx", d["quant_s"], "stage 1"),
+                 ("result readback from rx", d["copy_s"], "stage 1")]
+        mm -= d["ioctl_s"] + d["quant_s"] + d["copy_s"]
+    rows += [("matmul glue in Python" if rows else "matmuls (golden model, CPU)", mm, ""),
+             ("rmsnorm (input, post-attn, final)", prof.get("rmsnorm", 0.0), "stage 1"),
+             ("residual adds", prof.get("residual", 0.0), "stage 1"),
+             ("silu(gate) * up", prof.get("silu_mul", 0.0), "stage 1"),
+             ("argmax", prof.get("argmax", 0.0), "stage 1"),
+             ("qk-norm", prof.get("qk_norm", 0.0), "stage 2"),
+             ("rope", prof.get("rope", 0.0), "stage 2"),
+             ("kv cache write", prof.get("kv_write", 0.0), "stage 2"),
+             ("attention: scores, softmax, p.V", prof.get("attention", 0.0), "stage 2"),
+             ("embedding lookup", prof.get("embedding", 0.0), "stays on the PS")]
+    rows.append(("everything else (detokenize, print, loop)", wall - sum(r[1] for r in rows), ""))
+    print(f"\ndecode breakdown: {n} tokens, context {ctx}..{ctx + n}, {ms(wall):.1f} ms/token")
+    for name, s, note in rows:
+        print(f"  {name:44s} {ms(s):8.2f} ms  {100 * s / wall:5.1f}%  {note}")
 
 
 def main():
@@ -188,6 +232,10 @@ def main():
     ap.add_argument("--fp32", action="store_true", help="with --hf: run the CPU side in FP32 instead of BF16")
     ap.add_argument("--profile", type=int, nargs="?", const=30, default=0, metavar="N",
                     help="cProfile the generation and print the top N functions by own time (default 30)")
+    ap.add_argument("--breakdown", action="store_true",
+                    help="print decode time per token split by op (lean decoder only)")
+    ap.add_argument("--ctx", type=int, default=0, metavar="N",
+                    help="decode as if N tokens of (zero) context were already cached; for timing only")
     args = ap.parse_args()
     return selftest(args.dev) if args.selftest else generate(args)
 

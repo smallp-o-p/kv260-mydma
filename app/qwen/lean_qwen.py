@@ -19,6 +19,8 @@ Usage:
 """
 from __future__ import annotations
 
+import time
+
 import torch
 import torch.nn.functional as F
 
@@ -34,6 +36,8 @@ def _f32(t):
 
 
 class LeanQwen3:
+    prof = None          # set to {} to time decode steps by op (run_qwen.py --breakdown)
+
     def __init__(self, model, max_len: int = 256):
         cfg = model.config
         self.backend = model.backend
@@ -97,6 +101,15 @@ class LeanQwen3:
 
     # ----------------------------------------------------------------------- #
 
+    def _lap(self, name):
+        """Profiling: charge the time since the previous lap to `name`. No-op unless
+        self.prof is a dict (only decode steps are timed, see generate())."""
+        p = self.prof
+        if p is not None:
+            t = time.perf_counter()
+            p[name] = p.get(name, 0.0) + t - self._t
+            self._t = t
+
     def _rms(self, x, w):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * w
 
@@ -112,6 +125,8 @@ class LeanQwen3:
     def forward(self, ids, pos: int):
         """ids: list/1-D tensor of M token ids at positions pos..pos+M-1.
         Fills the KV cache and returns FP32 logits of the last position [V]."""
+        self._t = time.perf_counter()
+        lap = self._lap
         ids = torch.as_tensor(ids, dtype=torch.long).reshape(-1)
         M = ids.numel()
         T = pos + M
@@ -124,17 +139,23 @@ class LeanQwen3:
             mask = torch.ones(M, T, dtype=torch.bool).tril(pos).logical_not_()
         H, Hkv, D, rep = self.H, self.Hkv, self.D, self.rep
         qn, kvn = self.q_n, self.kv_n
+        lap("embedding")
 
         for ly in self.layers:
             h = self._rms(x, ly.in_norm)
+            lap("rmsnorm")
             qkv = self._lin(ly.qkv, h)                             # [M, qn + 2 kvn]
+            lap("matmul")
             q = self._rms(qkv[:, :qn].reshape(M, H, D), ly.q_norm)
             k = self._rms(qkv[:, qn:qn + kvn].reshape(M, Hkv, D), ly.k_norm)
             v = qkv[:, qn + kvn:].reshape(M, Hkv, D)
+            lap("qk_norm")
             q = self._rope(q, cos, sin)
             k = self._rope(k, cos, sin)
+            lap("rope")
             ly.k[:, pos:T] = k.transpose(0, 1)
             ly.v[:, pos:T] = v.transpose(0, 1)
+            lap("kv_write")
 
             # GQA: query head i uses kv head i // rep (transformers' repeat_kv order)
             qg = q.reshape(M, Hkv, rep, D).permute(1, 2, 0, 3).reshape(Hkv, rep * M, D)
@@ -144,30 +165,56 @@ class LeanQwen3:
             p = torch.softmax(s, -1)
             o = torch.matmul(p, ly.v[:, :T])                        # [Hkv, rep*M, D]
             o = o.view(Hkv, rep, M, D).permute(2, 0, 1, 3).reshape(M, H * D)
-            x = x + self._lin(ly.o, o)
+            lap("attention")
+            y = self._lin(ly.o, o)
+            lap("matmul")
+            x = x + y
+            lap("residual")
 
             h = self._rms(x, ly.post_norm)
+            lap("rmsnorm")
             gu = self._lin(ly.gu, h)
+            lap("matmul")
             a = F.silu(gu[:, :self.inter]) * gu[:, self.inter:]
-            x = x + self._lin(ly.down, a)
+            lap("silu_mul")
+            y = self._lin(ly.down, a)
+            lap("matmul")
+            x = x + y
+            lap("residual")
 
         x = self._rms(x[-1:], self.norm)
+        lap("rmsnorm")
         if self.head_handle is not None:
-            return self._lin(self.head_handle, x)[0]
-        return F.linear(x.to(self.head_w.dtype), self.head_w)[0].float()
+            out = self._lin(self.head_handle, x)[0]
+        else:
+            out = F.linear(x.to(self.head_w.dtype), self.head_w)[0].float()
+        lap("lm_head")
+        return out
 
     @torch.inference_mode()
-    def generate(self, prompt_ids, max_new_tokens: int, eos=(), on_token=None):
+    def generate(self, prompt_ids, max_new_tokens: int, eos=(), on_token=None, start_pos: int = 0):
         """Greedy decoding. Returns the new token ids. on_token(id) is called as
-        each token is produced (the first one right after prefill)."""
+        each token is produced (the first one right after prefill).
+        start_pos > 0 places the prompt after start_pos positions of zeros in the
+        KV cache: the output is meaningless, but every decode step pays for
+        attention over that much context (for timing long contexts quickly).
+        With self.prof set, only the decode steps are timed, not the prefill."""
         eos = {int(e) for e in (eos if isinstance(eos, (list, tuple, set)) else [eos]) if e is not None}
         prompt = torch.as_tensor(prompt_ids, dtype=torch.long).reshape(-1)
-        self._reserve(prompt.numel() + max_new_tokens)
+        self._reserve(start_pos + prompt.numel() + max_new_tokens)
+        for ly in self.layers:
+            ly.k[:, :start_pos] = 0
+            ly.v[:, :start_pos] = 0
         out = []
-        logits = self.forward(prompt, 0)
-        pos = prompt.numel()
+        prof, self.prof = self.prof, None                   # don't time the prefill
+        logits = self.forward(prompt, start_pos)
+        self.prof = prof
+        pos = start_pos + prompt.numel()
         while True:
+            t0 = time.perf_counter()
             t = int(torch.argmax(logits))
+            if self.prof is not None:
+                self.prof["argmax"] = self.prof.get("argmax", 0.0) + time.perf_counter() - t0
             out.append(t)
             if on_token is not None:
                 on_token(t)
